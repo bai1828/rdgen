@@ -70,7 +70,7 @@ jobs:
           # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
           - {
               target: i686-pc-windows-msvc,
-              os: windows-2022,
+              os: windows-2025,
               arch: x86,
               vcpkg-triplet: x86-windows-static,
             }
@@ -312,6 +312,17 @@ jobs:
           key: vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
           restore-keys: |
             vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-
+
+      # buildtrees holds per-port build output (ffmpeg, libvpx, ...). Caching it
+      # turns those multi-minute rebuilds into incremental ones.
+      - name: Restore vcpkg buildtrees cache
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: C:\vcpkg\buildtrees
+          key: vcpkg-buildtrees-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
+          restore-keys: |
+            vcpkg-buildtrees-${{ env.VCPKG_COMMIT_ID }}-
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11

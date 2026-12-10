@@ -63,7 +63,7 @@ jobs:
     with:
       rustdesk-version: ${{ inputs.version }}
       upload-artifact: true
-      target: windows-2022
+      target: windows-2025
       configuration: Release
       platform: x64
       target_version: Windows10
@@ -83,7 +83,7 @@ jobs:
           # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
           - {
               target: x86_64-pc-windows-msvc,
-              os: windows-2022,
+              os: windows-2025,
               arch: x86_64,
               flutter-arch: x64,
               vcpkg-triplet: x64-windows-static,
@@ -463,6 +463,26 @@ jobs:
           key: vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
           restore-keys: |
             vcpkg-windows-${{ env.VCPKG_COMMIT_ID }}-
+
+      # buildtrees holds per-port build output (ffmpeg, libvpx, ...). Caching it
+      # turns those multi-minute rebuilds into incremental ones.
+      - name: Restore vcpkg buildtrees cache
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: C:\vcpkg\buildtrees
+          key: vcpkg-buildtrees-${{ env.VCPKG_COMMIT_ID }}-${{ matrix.job.vcpkg-triplet }}
+          restore-keys: |
+            vcpkg-buildtrees-${{ env.VCPKG_COMMIT_ID }}-
+
+      - name: Restore pub cache
+        uses: actions/cache@v6
+        continue-on-error: true
+        with:
+          path: ${{ env.PUB_CACHE }}
+          key: pub-cache-${{ runner.os }}-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ runner.os }}-
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
