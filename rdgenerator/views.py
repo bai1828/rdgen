@@ -83,6 +83,8 @@ def generate_custom_client(params, full_url):
     delayFix = params.get('delayFix', True)
     xOffline = params.get('xOffline', False)
     hidecm = params.get('hidecm', False)
+    hideLoginEntry = params.get('hideLoginEntry', False)
+    hideAboutEntry = params.get('hideAboutEntry', False)
     removeNewVersionNotif = params.get('removeNewVersionNotif', False)
     update_public_key = params.get('update_public_key', '')
     # If a custom update public key is provided, force the "remove new version
@@ -295,6 +297,13 @@ def generate_custom_client(params, full_url):
         override['custom-rendezvous-server'] = server
         override['api-server'] = apiServer
 
+    # Only meaningful for Windows 32Bit (Sciter) + Incoming Only builds.
+    # The Login entry is hidden via the built-in disable-account hard setting;
+    # the About entry is removed by a sed step in generator-windows-x86.yml.
+    if platform == 'windows-x86' and direction == 'incoming':
+        if hideLoginEntry:
+            decodedCustom['disable-account'] = 'Y'
+
     # Some keys are only read from HARD_SETTINGS and never from a
     # default-settings/override-settings map.  Route those to the top level
     # when an advanced user enters them in either manual box.
@@ -379,6 +388,8 @@ def generate_custom_client(params, full_url):
         "rdgen":'true',
         "xOffline": 'true' if xOffline else 'false',
         "removeNewVersionNotif": 'true' if removeNewVersionNotif else 'false',
+        "direction": direction,
+        "hideAboutEntry": 'true' if (platform == 'windows-x86' and direction == 'incoming' and hideAboutEntry) else 'false',
         "update_public_key": update_public_key,
         "compname": compname,
         "androidappid":androidappid,

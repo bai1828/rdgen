@@ -713,6 +713,12 @@
                     <label for="{{ form.autoClose.id_for_label }}">{{ form.autoClose }} Automatically close incoming sessions on user inactivity</label><br>
 
                     <label for="{{ form.hidecm.id_for_label }}">{{ form.hidecm }} Allow hiding the connection window from remote screen.</label><br>
+
+                    <div id="x86IncomingOnly" style="display:none; border-left:3px solid #888; padding-left:8px; margin:6px 0;">
+                        <small><i class="fas fa-info-circle"></i> The following two options only apply to <b>Windows 32Bit + Incoming Only</b> builds.</small><br>
+                        <label for="{{ form.hideLoginEntry.id_for_label }}">{{ form.hideLoginEntry }} Hide the Login menu entry</label><br>
+                        <label for="{{ form.hideAboutEntry.id_for_label }}">{{ form.hideAboutEntry }} Hide the About menu entry</label><br>
+                    </div>
             </div>
         
             <div class="section">
@@ -1057,6 +1063,24 @@
                 approveModeField.value = 'password-click';
             }
         });
+
+        // Show the login/about entry toggles only for Windows 32Bit + Incoming Only.
+        const x86IncomingDiv = document.getElementById('x86IncomingOnly');
+        function syncX86IncomingVisibility() {
+            const platform = document.getElementById('id_platform').value;
+            const direction = document.querySelector('input[name="direction"]:checked');
+            const show = (platform === 'windows-x86' && direction && direction.value === 'incoming');
+            x86IncomingDiv.style.display = show ? 'block' : 'none';
+        }
+        // Platform is switched via the .platform-icon button group, which sets
+        // id_platform.value WITHOUT firing a change event, so hook the clicks.
+        document.querySelectorAll('.platform-icon').forEach(function(icon) {
+            icon.addEventListener('click', syncX86IncomingVisibility);
+        });
+        document.querySelectorAll('input[name="direction"]').forEach(function(r) {
+            r.addEventListener('change', syncX86IncomingVisibility);
+        });
+        syncX86IncomingVisibility();
         const enableKeyboard = document.getElementById("{{ form.enableKeyboard.id_for_label }}");
         const enableClipboard = document.getElementById("{{ form.enableClipboard.id_for_label }}");
         const enableFileTransfer = document.getElementById("{{ form.enableFileTransfer.id_for_label }}");

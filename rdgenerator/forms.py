@@ -146,6 +146,10 @@ class GenerateForm(forms.Form):
     enableCamera = forms.BooleanField(initial=True, required=False)
     enableTerminal = forms.BooleanField(initial=True, required=False)
 
+    # UI entry visibility (Windows 32Bit + Incoming Only builds only)
+    hideLoginEntry = forms.BooleanField(initial=False, required=False)
+    hideAboutEntry = forms.BooleanField(initial=False, required=False)
+
     #Other
     removeWallpaper = forms.BooleanField(initial=True, required=False)
 

@@ -5,3 +5,4 @@ gunicorn.conf
 *.zip
 *.png
 *.zip
+exe

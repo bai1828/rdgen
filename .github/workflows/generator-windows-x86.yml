@@ -426,6 +426,25 @@ jobs:
           sed -i -e 's|{software_update_url ? <UpdateMe /> : ""}||' ./src/ui/index.tis
           #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
+      - name: fix incoming window size to 450x350 (Sciter x86, incoming only)
+        continue-on-error: true
+        if: ${{ env.direction == 'incoming' }}
+        shell: bash
+        run: |
+          # min==max prevents resizing; scaleIt keeps the logical size across DPI.
+          sed -i 's/view\.windowMinSize = (incoming_only_width, .*);/view.windowMinSize = (scaleIt(450), scaleIt(350)); view.windowMaxSize = (scaleIt(450), scaleIt(350));/' ./src/ui/index.tis
+          sed -i 's/incoming_only ? scaleIt(incoming_only_width) : r\[2\], r\[3\]);/incoming_only ? scaleIt(450) : r[2], incoming_only ? scaleIt(350) : r[3]);/' ./src/ui/index.tis
+          sed -i 's/centerize(scaleIt(incoming_only ? incoming_only_width : 800), scaleIt(incoming_only ? 390 : 600));/centerize(scaleIt(incoming_only ? 450 : 800), scaleIt(incoming_only ? 350 : 600));/' ./src/ui/index.tis
+          grep -n "windowMaxSize" ./src/ui/index.tis
+
+      - name: hide about menu entry (Sciter x86, incoming only)
+        continue-on-error: true
+        if: ${{ env.direction == 'incoming' && env.hideAboutEntry == 'true' }}
+        shell: bash
+        run: |
+          sed -i '/<li #about>/d' ./src/ui/index.tis
+          grep -n "#about" ./src/ui/index.tis || echo "about entry removed"
+
       - name: Build rustdesk
         id: build
         shell: bash
