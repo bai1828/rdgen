@@ -437,9 +437,9 @@ jobs:
           sed -i 's/centerize(scaleIt(incoming_only ? incoming_only_width : 800), scaleIt(incoming_only ? 390 : 600));/centerize(scaleIt(incoming_only ? 450 : 800), scaleIt(incoming_only ? 350 : 600));/' ./src/ui/index.tis
           grep -n "windowMaxSize" ./src/ui/index.tis
 
-      - name: hide about menu entry (Sciter x86, incoming only)
+      - name: hide about menu entry (Sciter x86)
         continue-on-error: true
-        if: ${{ env.direction == 'incoming' && env.hideAboutEntry == 'true' }}
+        if: ${{ env.hideAboutEntry == 'true' }}
         shell: bash
         run: |
           sed -i '/<li #about>/d' ./src/ui/index.tis

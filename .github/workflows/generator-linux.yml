@@ -472,6 +472,15 @@ jobs:
           sed -i -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
           #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
+      - name: hide about entry (Flutter desktop)
+        continue-on-error: true
+        if: ${{ env.hideAboutEntry == 'true' }}
+        shell: bash
+        run: |
+          # Remove the About tab from the settings tab list.
+          sed -i '/SettingsTabKey\.about,/d' ./flutter/lib/desktop/pages/desktop_setting_page.dart
+          grep -n "SettingsTabKey.about," ./flutter/lib/desktop/pages/desktop_setting_page.dart || echo "about tab removed"
+
       - name: Restore bridge files
         if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         uses: actions/download-artifact@master

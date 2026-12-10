@@ -662,6 +662,39 @@ jobs:
           sed -i -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
           #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
+      - name: hide about entry (Flutter mobile)
+        continue-on-error: true
+        if: ${{ env.hideAboutEntry == 'true' }}
+        shell: python
+        run: |
+          # Remove the whole About SettingsSection (bracket-matched, version-agnostic).
+          p = "flutter/lib/mobile/pages/settings_page.dart"
+          s = open(p, encoding="utf-8").read()
+          marker = 'SettingsSection(\n          title: Text(translate("About")),'
+          i = s.find(marker)
+          if i == -1:
+              print("WARNING: About SettingsSection not found; skipping")
+          else:
+              j = s.index("(", i)
+              depth = 0
+              k = j
+              while k < len(s):
+                  c = s[k]
+                  if c == "(":
+                      depth += 1
+                  elif c == ")":
+                      depth -= 1
+                      if depth == 0:
+                          break
+                  k += 1
+              end = k + 1
+              while end < len(s) and s[end] in " \t,":
+                  end += 1
+              if end < len(s) and s[end] == "\n":
+                  end += 1
+              open(p, "w", encoding="utf-8").write(s[:i] + s[end:])
+              print("About SettingsSection removed")
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |

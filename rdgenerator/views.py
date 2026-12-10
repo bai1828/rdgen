@@ -297,12 +297,11 @@ def generate_custom_client(params, full_url):
         override['custom-rendezvous-server'] = server
         override['api-server'] = apiServer
 
-    # Only meaningful for Windows 32Bit (Sciter) + Incoming Only builds.
-    # The Login entry is hidden via the built-in disable-account hard setting;
-    # the About entry is removed by a sed step in generator-windows-x86.yml.
-    if platform == 'windows-x86' and direction == 'incoming':
-        if hideLoginEntry:
-            decodedCustom['disable-account'] = 'Y'
+    # Hidden entries apply to all platforms. The Login entry is hidden via the
+    # built-in disable-account hard setting; the About entry is removed by a
+    # per-platform patch step in each generator workflow.
+    if hideLoginEntry:
+        decodedCustom['disable-account'] = 'Y'
 
     # Some keys are only read from HARD_SETTINGS and never from a
     # default-settings/override-settings map.  Route those to the top level
@@ -389,7 +388,7 @@ def generate_custom_client(params, full_url):
         "xOffline": 'true' if xOffline else 'false',
         "removeNewVersionNotif": 'true' if removeNewVersionNotif else 'false',
         "direction": direction,
-        "hideAboutEntry": 'true' if (platform == 'windows-x86' and direction == 'incoming' and hideAboutEntry) else 'false',
+        "hideAboutEntry": 'true' if hideAboutEntry else 'false',
         "update_public_key": update_public_key,
         "compname": compname,
         "androidappid":androidappid,
@@ -453,9 +452,13 @@ def generate_custom_client(params, full_url):
                 "log_url": github_data.get('html_url')
             }
         else:
+            logger.warning(
+                "GitHub dispatch rejected: status=%s body=%s",
+                response.status_code, response.text,
+            )
             return {
                 "success": False,
-                "error": "GitHub rejected the start request",
+                "error": f"GitHub rejected the start request (HTTP {response.status_code}): {response.text}",
                 "status_code": 500
             }
     except Exception as e:
