@@ -449,11 +449,37 @@ jobs:
       - name: Patch flutter
         shell: bash
         run: |
-          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-          cd $(dirname $(dirname $(which flutter)))
-          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
-            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          DIFF=flutter_3.24.4_dropdown_menu_enableFilter.diff
+          FLUTTER_SDK="$(dirname "$(dirname "$(which flutter)")")"
+          echo "Flutter SDK: $FLUTTER_SDK"
+          cp ".github/patches/$DIFF" "$FLUTTER_SDK"
+          cd "$FLUTTER_SDK"
+          if [[ "3.24.5" != "${{ env.FLUTTER_VERSION }}" ]]; then
+            echo "Flutter ${{ env.FLUTTER_VERSION }}: dropdown patch not needed, skipping"
+            exit 0
           fi
+          # The runner's core.autocrlf=true rewrites *.diff to CRLF on checkout,
+          # but the Flutter SDK sources are LF, so every context line fails to
+          # match ("patch does not apply"). Normalise to LF first.
+          sed -i 's/\r$//' "$DIFF"
+          file "$DIFF" 2>/dev/null || true
+          # flutter-action's SDK cache is saved AFTER this step, so a later run
+          # can restore an already-patched tree. Detect that instead of failing.
+          if git apply --reverse --check "$DIFF" >/dev/null 2>&1; then
+            echo "Patch already applied in the cached SDK; nothing to do."
+          elif git apply --check "$DIFF" >/dev/null 2>&1; then
+            git apply "$DIFF"
+            echo "Patch applied."
+          else
+            echo "git apply failed; retrying with 3-way merge"
+            if ! git apply -3 "$DIFF"; then
+              echo "::error::Could not apply $DIFF to the Flutter SDK"
+              git --no-pager diff --stat -- packages/flutter/lib/src/material/dropdown_menu.dart || true
+              exit 1
+            fi
+          fi
+          echo "--- verification ---"
+          grep -n "_enableFilter = false;" packages/flutter/lib/src/material/dropdown_menu.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1

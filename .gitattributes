@@ -1,0 +1,6 @@
+# Patch files must keep LF on checkout. Windows runners default to
+# core.autocrlf=true, which rewrites them to CRLF; `git apply` then fails to
+# match the LF sources of the Flutter SDK / RustDesk tree with
+# "patch does not apply".
+*.diff text eol=lf
+*.patch text eol=lf
