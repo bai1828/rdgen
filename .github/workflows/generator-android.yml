@@ -695,6 +695,48 @@ jobs:
               open(p, "w", encoding="utf-8").write(s[:i] + s[end:])
               print("About SettingsSection removed")
 
+      - name: hide chat tab (Flutter mobile)
+        continue-on-error: true
+        if: ${{ env.hideAndroidChat == 'true' }}
+        shell: bash
+        run: |
+          # The Chat page is added to the bottom navigation under
+          # "if (isAndroid && !bind.isOutgoingOnly())"; forcing the guard off
+          # drops the tab while keeping ChatPage referenced (no unused import).
+          sed -i 's/    if (isAndroid && !bind.isOutgoingOnly()) {/    if (isAndroid \&\& !bind.isOutgoingOnly() \&\& false) {/' ./flutter/lib/mobile/pages/home_page.dart
+          grep -n "isAndroid && !bind.isOutgoingOnly()" ./flutter/lib/mobile/pages/home_page.dart
+
+      - name: hide deploy entries (Flutter mobile)
+        continue-on-error: true
+        if: ${{ env.hideAndroidDeploy == 'true' }}
+        shell: python
+        run: |
+          # 1) Remove the "Deploy" settings tile.
+          p = "flutter/lib/mobile/pages/settings_page.dart"
+          s = open(p, encoding="utf-8").read()
+          old = ("          if (isAndroid && !bind.isOutgoingOnly())\n"
+                 "            SettingsTile(\n"
+                 "                title: Text(translate('Deploy')),\n")
+          new = "          if (false)\n            SettingsTile(\n                title: Text(translate('Deploy')),\n"
+          if old in s:
+              s = s.replace(old, new, 1)
+              open(p, "w", encoding="utf-8").write(s)
+              print("Deploy settings tile hidden")
+          else:
+              print("WARNING: Deploy settings tile pattern not found")
+
+          # 2) Stop the startup "server requires deployment" prompt.
+          p2 = "flutter/lib/main.dart"
+          s2 = open(p2, encoding="utf-8").read()
+          old2 = "  if (isAndroid) {\n    platformFFI.registerEventHandler("
+          new2 = "  if (isAndroid && false) {\n    platformFFI.registerEventHandler("
+          if old2 in s2:
+              s2 = s2.replace(old2, new2, 1)
+              open(p2, "w", encoding="utf-8").write(s2)
+              print("Deploy startup prompt disabled")
+          else:
+              print("WARNING: deploy prompt registration pattern not found")
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |

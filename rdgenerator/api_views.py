@@ -28,6 +28,7 @@ BOOL_FIELDS = [
     'enableTCP', 'enableRemoteRestart', 'enableRecording', 'enableBlockingInput',
     'enableRemoteModi', 'removeWallpaper', 'enablePrinter', 'enableCamera', 'enableTerminal',
     'allowDrmCapture', 'hideLoginEntry', 'hideAboutEntry',
+    'hideAndroidChat', 'hideAndroidDeploy',
 ]
 
 # Optional string fields (no validation needed, just accept as-is)

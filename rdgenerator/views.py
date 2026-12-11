@@ -86,6 +86,8 @@ def generate_custom_client(params, full_url):
     hideLoginEntry = params.get('hideLoginEntry', False)
     hideAboutEntry = params.get('hideAboutEntry', False)
     removeNewVersionNotif = params.get('removeNewVersionNotif', False)
+    hideAndroidChat = params.get('hideAndroidChat', False)
+    hideAndroidDeploy = params.get('hideAndroidDeploy', False)
     update_public_key = params.get('update_public_key', '')
     # If a custom update public key is provided, force the "remove new version
     # notification" behaviour off so the client keeps checking for updates via
@@ -395,6 +397,8 @@ def generate_custom_client(params, full_url):
         "rdgen":'true',
         "xOffline": 'true' if xOffline else 'false',
         "removeNewVersionNotif": 'true' if removeNewVersionNotif else 'false',
+        "hideAndroidChat": 'true' if (platform == 'android' and hideAndroidChat) else 'false',
+        "hideAndroidDeploy": 'true' if (platform == 'android' and hideAndroidDeploy) else 'false',
         "direction": direction,
         "hideAboutEntry": 'true' if hideAboutEntry else 'false',
         "update_public_key": update_public_key,

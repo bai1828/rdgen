@@ -181,6 +181,9 @@ class GenerateForm(forms.Form):
     #custom added features
     xOffline = forms.BooleanField(initial=False, required=False)
     removeNewVersionNotif = forms.BooleanField(initial=False, required=False)
+    # Android only: hide the bottom-nav Chat tab and the Deploy entries.
+    hideAndroidChat = forms.BooleanField(initial=False, required=False)
+    hideAndroidDeploy = forms.BooleanField(initial=False, required=False)
 
     def clean_iconfile(self):
         logger.info("checking icon")

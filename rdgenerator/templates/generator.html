@@ -741,6 +741,11 @@
                     <label for="{{ form.removeNewVersionNotif.id_for_label }}">{{ form.removeNewVersionNotif }} Remove notification for new versions.</label><br>
                     <label for="{{ form.hideLoginEntry.id_for_label }}">{{ form.hideLoginEntry }} Hide the Login/account entry (all platforms)</label><br>
                     <label for="{{ form.hideAboutEntry.id_for_label }}">{{ form.hideAboutEntry }} Hide the About entry/page (all platforms)</label><br>
+                    <div id="androidOnlyOptions" style="display:none; border-left:3px solid #888; padding-left:8px; margin:6px 0;">
+                        <small><i class="fas fa-robot"></i> The following options only apply to <b>Android</b> builds.</small><br>
+                        <label for="{{ form.hideAndroidChat.id_for_label }}">{{ form.hideAndroidChat }} Hide the Chat tab (bottom navigation)</label><br>
+                        <label for="{{ form.hideAndroidDeploy.id_for_label }}">{{ form.hideAndroidDeploy }} Hide the Deploy entries (settings item and startup prompt)</label><br>
+                    </div>
             </div>
 
             <div class="section section--wide">
@@ -1075,6 +1080,26 @@
         }
         permissionsModeField.addEventListener('change', syncPermissionsModeNote);
         syncPermissionsModeNote();
+
+        // Android-only options are shown solely when the target platform is Android.
+        const androidOnlyDiv = document.getElementById('androidOnlyOptions');
+        const hideAndroidChatField = document.getElementById("{{ form.hideAndroidChat.id_for_label }}");
+        const hideAndroidDeployField = document.getElementById("{{ form.hideAndroidDeploy.id_for_label }}");
+        function syncAndroidOnlyVisibility() {
+            const isAndroidPlatform = document.getElementById('id_platform').value === 'android';
+            androidOnlyDiv.style.display = isAndroidPlatform ? 'block' : 'none';
+            if (!isAndroidPlatform) {
+                // Do not submit flags that do not apply to the chosen platform.
+                hideAndroidChatField.checked = false;
+                hideAndroidDeployField.checked = false;
+            }
+        }
+        // The platform is switched by the .platform-icon button group, which sets
+        // id_platform.value WITHOUT firing a change event, so hook the clicks.
+        document.querySelectorAll('.platform-icon').forEach(function(icon) {
+            icon.addEventListener('click', syncAndroidOnlyVisibility);
+        });
+        syncAndroidOnlyVisibility();
 
         const enableKeyboard = document.getElementById("{{ form.enableKeyboard.id_for_label }}");        const enableClipboard = document.getElementById("{{ form.enableClipboard.id_for_label }}");
         const enableFileTransfer = document.getElementById("{{ form.enableFileTransfer.id_for_label }}");
