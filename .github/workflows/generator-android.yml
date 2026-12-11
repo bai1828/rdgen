@@ -700,11 +700,20 @@ jobs:
         if: ${{ env.hideAndroidChat == 'true' }}
         shell: bash
         run: |
-          # The Chat page is added to the bottom navigation under
-          # "if (isAndroid && !bind.isOutgoingOnly())"; forcing the guard off
-          # drops the tab while keeping ChatPage referenced (no unused import).
-          sed -i 's/    if (isAndroid && !bind.isOutgoingOnly()) {/    if (isAndroid \&\& !bind.isOutgoingOnly() \&\& false) {/' ./flutter/lib/mobile/pages/home_page.dart
-          grep -n "isAndroid && !bind.isOutgoingOnly()" ./flutter/lib/mobile/pages/home_page.dart
+          # ChatPage and ServerPage ("Share screen") are added by the SAME
+          # `if (isAndroid && !bind.isOutgoingOnly())` block, so disabling that
+          # guard would also drop the Share screen tab. Instead, keep the guard
+          # and only drop ChatPage:
+          #   1) remove the `_chatPageTabIndex` assignment (it must stay -1, or
+          #      isChatPageCurrentTab would match the Share screen index);
+          #   2) add ServerPage alone.
+          F=./flutter/lib/mobile/pages/home_page.dart
+          sed -i '/^      _chatPageTabIndex = _pages.length;$/d' "$F"
+          sed -i 's|      _pages.addAll(\[ChatPage(type: ChatPageType.mobileMain), ServerPage()\]);|      _pages.add(ServerPage());|' "$F"
+          echo "--- verification ---"
+          grep -n "_pages.add" "$F"
+          grep -n "_chatPageTabIndex = " "$F" || echo "index assignment removed (stays -1)"
+          grep -n "ChatPage" "$F" || echo "ChatPage reference removed"
 
       - name: hide deploy entries (Flutter mobile)
         continue-on-error: true
