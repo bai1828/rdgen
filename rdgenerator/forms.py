@@ -132,6 +132,17 @@ class GenerateForm(forms.Form):
 
     #Permissions
     permissionsType = forms.ChoiceField(choices=[('custom', 'Custom'),('full', 'Full Access'),('view','Screen share')], initial='custom')
+    # override = baked into override-settings (client cannot change, applies to
+    # machines that already saved settings); default = baked into
+    # default-settings (client can change, only affects fresh installs).
+    permissionsMode = forms.ChoiceField(
+        label="Permission enforcement",
+        choices=[
+            ('override', 'Enforce (override) - client cannot change'),
+            ('default', 'Default - client can change'),
+        ],
+        initial='override',
+    )
     enableKeyboard =  forms.BooleanField(initial=True, required=False)
     enableClipboard = forms.BooleanField(initial=True, required=False)
     enableFileTransfer = forms.BooleanField(initial=True, required=False)

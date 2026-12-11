@@ -141,6 +141,9 @@ def generate_custom_client(params, full_url):
     enableDirectIP = params.get('enableDirectIP', False)
     autoClose = params.get('autoClose', False)
     permissionsType = params.get('permissionsType', 'custom')
+    permissionsMode = params.get('permissionsMode', 'override')
+    if permissionsMode not in ('override', 'default'):
+        permissionsMode = 'override'
     enableKeyboard = params.get('enableKeyboard', True)
     enableClipboard = params.get('enableClipboard', True)
     enableFileTransfer = params.get('enableFileTransfer', True)
@@ -265,16 +268,24 @@ def generate_custom_client(params, full_url):
 
     default['verification-method'] = verificationMethod
 
-    override['access-mode'] = permissionsType
-    override['enable-keyboard'] = 'Y' if enableKeyboard else 'N'
-    override['enable-clipboard'] = 'Y' if enableClipboard else 'N'
-    override['enable-file-transfer'] = 'Y' if enableFileTransfer else 'N'
-    override['enable-audio'] = 'Y' if enableAudio else 'N'
-    override['enable-tunnel'] = 'Y' if enableTCP else 'N'
-    override['enable-remote-restart'] = 'Y' if enableRemoteRestart else 'N'
-    override['enable-record-session'] = 'Y' if enableRecording else 'N'
-    override['enable-block-input'] = 'Y' if enableBlockingInput else 'N'
-    override['allow-remote-config-modification'] = 'Y' if enableRemoteModi else 'N'
+    # Permission options are enforced through override-settings by default, so
+    # they also apply to machines that already saved a config. Choosing
+    # "default" writes them to default-settings instead: the client can then
+    # change them, but the baked values only affect fresh installs.
+    perm = default if permissionsMode == 'default' else override
+    perm['access-mode'] = permissionsType
+    perm['enable-keyboard'] = 'Y' if enableKeyboard else 'N'
+    perm['enable-clipboard'] = 'Y' if enableClipboard else 'N'
+    perm['enable-file-transfer'] = 'Y' if enableFileTransfer else 'N'
+    perm['enable-audio'] = 'Y' if enableAudio else 'N'
+    perm['enable-tunnel'] = 'Y' if enableTCP else 'N'
+    perm['enable-remote-restart'] = 'Y' if enableRemoteRestart else 'N'
+    perm['enable-record-session'] = 'Y' if enableRecording else 'N'
+    perm['enable-block-input'] = 'Y' if enableBlockingInput else 'N'
+    perm['allow-remote-config-modification'] = 'Y' if enableRemoteModi else 'N'
+    perm['enable-remote-printer'] = 'Y' if enablePrinter else 'N'
+    perm['enable-camera'] = 'Y' if enableCamera else 'N'
+    perm['enable-terminal'] = 'Y' if enableTerminal else 'N'
     override['direct-server'] = 'Y' if enableDirectIP else 'N'
     # hide_cm() only returns true with approve-mode=password,
     # verification-method=use-permanent-password and a permanent password, so do
@@ -290,9 +301,6 @@ def generate_custom_client(params, full_url):
     # machines that already saved a config with the option off.
     if allowDrmCapture:
         override['allow-drm-capture'] = 'Y'
-    override['enable-remote-printer'] = 'Y' if enablePrinter else 'N'
-    override['enable-camera'] = 'Y' if enableCamera else 'N'
-    override['enable-terminal'] = 'Y' if enableTerminal else 'N'
     if direction == 'incoming':
         override['custom-rendezvous-server'] = server
         override['api-server'] = apiServer

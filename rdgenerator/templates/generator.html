@@ -713,14 +713,13 @@
                     <label for="{{ form.autoClose.id_for_label }}">{{ form.autoClose }} Automatically close incoming sessions on user inactivity</label><br>
 
                     <label for="{{ form.hidecm.id_for_label }}">{{ form.hidecm }} Allow hiding the connection window from remote screen.</label><br>
-
-                    <label for="{{ form.hideLoginEntry.id_for_label }}">{{ form.hideLoginEntry }} Hide the Login/account entry (all platforms)</label><br>
-                    <label for="{{ form.hideAboutEntry.id_for_label }}">{{ form.hideAboutEntry }} Hide the About entry/page (all platforms)</label><br>
             </div>
         
             <div class="section">
                 <h2><i class="fas fa-lock"></i> Permissions</h2>
-                    The following permissions are enforced (override) and cannot be changed by the client. This is required so they also apply to machines that already have saved settings.<br>
+                    <span id="permissionsModeNote">The following permissions are enforced (override) and cannot be changed by the client. This is required so they also apply to machines that already have saved settings.</span><br>
+                    <label for="{{ form.permissionsMode.id_for_label }}">{{ form.permissionsMode.label }}:</label>
+                    {{ form.permissionsMode }}<br><br>
                     <label for="{{ form.permissionsType.id_for_label }}">Permission type:</label>
                     {{ form.permissionsType }}<br><br>
                     <div class="checkbox-group">
@@ -740,6 +739,8 @@
                 <h2><i class="fas fa-code"></i> Code Changes</h2>
                     <label for="{{ form.xOffline.id_for_label }}">{{ form.xOffline }} Display an X for offline devices in the addressbook.</label><br>
                     <label for="{{ form.removeNewVersionNotif.id_for_label }}">{{ form.removeNewVersionNotif }} Remove notification for new versions.</label><br>
+                    <label for="{{ form.hideLoginEntry.id_for_label }}">{{ form.hideLoginEntry }} Hide the Login/account entry (all platforms)</label><br>
+                    <label for="{{ form.hideAboutEntry.id_for_label }}">{{ form.hideAboutEntry }} Hide the About entry/page (all platforms)</label><br>
             </div>
 
             <div class="section section--wide">
@@ -1060,8 +1061,22 @@
                 approveModeField.value = 'password-click';
             }
         });
-        const enableKeyboard = document.getElementById("{{ form.enableKeyboard.id_for_label }}");
-        const enableClipboard = document.getElementById("{{ form.enableClipboard.id_for_label }}");
+        // Permissions are enforced (override-settings) by default. In "default"
+        // mode they are baked into default-settings and stay editable, but then
+        // they only affect fresh installs.
+        const permissionsModeField = document.getElementById("{{ form.permissionsMode.id_for_label }}");
+        const permissionsModeNote = document.getElementById('permissionsModeNote');
+        const PERM_NOTES = {
+            override: 'The following permissions are enforced (override) and cannot be changed by the client. This is required so they also apply to machines that already have saved settings.',
+            default: 'The following permissions are written to the default settings: the client can change them after installation. They only apply to machines without a saved configuration.'
+        };
+        function syncPermissionsModeNote() {
+            permissionsModeNote.textContent = PERM_NOTES[permissionsModeField.value] || PERM_NOTES.override;
+        }
+        permissionsModeField.addEventListener('change', syncPermissionsModeNote);
+        syncPermissionsModeNote();
+
+        const enableKeyboard = document.getElementById("{{ form.enableKeyboard.id_for_label }}");        const enableClipboard = document.getElementById("{{ form.enableClipboard.id_for_label }}");
         const enableFileTransfer = document.getElementById("{{ form.enableFileTransfer.id_for_label }}");
         const enableAudio = document.getElementById("{{ form.enableAudio.id_for_label }}");
         const enableTCP = document.getElementById("{{ form.enableTCP.id_for_label }}");

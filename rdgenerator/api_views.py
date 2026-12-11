@@ -18,6 +18,7 @@ THEME_DORO_CHOICES = ['default', 'override']
 PASS_APPROVE_MODE_CHOICES = ['password', 'click', 'password-click']
 VERIFICATION_METHOD_CHOICES = ['use-temporary-password', 'use-permanent-password', 'use-both-passwords']
 PERMISSIONS_TYPE_CHOICES = ['custom', 'full', 'view']
+PERMISSIONS_MODE_CHOICES = ['override', 'default']
 
 # Boolean fields
 BOOL_FIELDS = [
@@ -73,6 +74,7 @@ def validate_generate_params(data):
         # override-settings so they apply to existing installations.  The old
         # field is still accepted in incoming JSON and simply ignored.
         'permissionsType': (PERMISSIONS_TYPE_CHOICES, 'custom'),
+        'permissionsMode': (PERMISSIONS_MODE_CHOICES, 'override'),
     }
     for field, (choices, default) in choice_validations.items():
         value = data.get(field, default)
