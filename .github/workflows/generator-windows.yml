@@ -580,6 +580,11 @@ jobs:
         shell: bash
         run: | 
           sed -i -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
+          # Also drop the General > Other > "Auto update" toggle. Upstream only
+          # guards it with !isCustomClient() on macOS, not Windows, so an
+          # installed MSI always shows it regardless of customisation.
+          sed -i '/^    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||$/{N;s/.*/    final showAutoUpdate = false;/}' ./flutter/lib/desktop/pages/desktop_setting_page.dart
+          grep -n "showAutoUpdate" ./flutter/lib/desktop/pages/desktop_setting_page.dart
           #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
 
       - name: hide about entry (Flutter desktop)
