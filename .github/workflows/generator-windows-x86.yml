@@ -423,8 +423,30 @@ jobs:
         if: env.removeNewVersionNotif == 'true'
         shell: bash
         run: | 
-          sed -i -e 's|{software_update_url ? <UpdateMe /> : ""}||' ./src/ui/index.tis
+          # Sciter has three separate version-related widgets; InstallMe (the
+          # "install" prompt) is intentionally left in place.
+          #   #allow-auto-update -> menu toggle
+          #   <UpdateMe />       -> "new version available" banner
+          #   <UpgradeMe />      -> "please upgrade" card
+          sed -i '/<li #allow-auto-update>/d' ./src/ui/index.tis
+          sed -i '/<UpdateMe \/>/d' ./src/ui/index.tis
+          sed -i '/<UpgradeMe \/>/d' ./src/ui/index.tis
+          echo "--- verification ---"
+          grep -n "allow-auto-update\|UpdateMe\|UpgradeMe\|InstallMe" ./src/ui/index.tis || true
           #sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
+
+      - name: match flutter default window size (Sciter x86, non-incoming)
+        continue-on-error: true
+        if: ${{ env.direction != 'incoming' }}
+        shell: bash
+        run: |
+          # The Flutter desktop runner always opens the main window at 800x600
+          # (see flutter/windows/runner/main.cpp). The Sciter UI already falls
+          # back to centerize(800, 600) for non-incoming, but it first restores
+          # the last saved size, so a second launch differs. Restrict that
+          # restore to incoming so non-incoming always gets 800x600.
+          sed -i 's/^    if (isReasonableSize(r) \&\& r\[2\] > 0) {$/    if (incoming_only \&\& isReasonableSize(r) \&\& r[2] > 0) {/' ./src/ui/index.tis
+          grep -n "isReasonableSize(r)" ./src/ui/index.tis
 
       - name: fix incoming window size to 450x350 (Sciter x86, incoming only)
         continue-on-error: true
