@@ -746,6 +746,58 @@ jobs:
           else:
               print("WARNING: deploy prompt registration pattern not found")
 
+      - name: fix android audio frame size not multiple of 960
+        shell: python
+        run: |
+          # RustDesk's Android audio path encodes in fixed 960-sample batches and
+          # silently drops any buffer whose sample count is not a multiple of 960
+          # (src/server/audio_service.rs send_f32 -> "invalid audio data size").
+          # AudioRecordHandle asks for 2*4*getMinBufferSize() bytes, and on some
+          # devices that is a power of two (e.g. 131072 bytes = 32768 samples,
+          # 32768 % 960 == 128), so every frame is dropped and the client stays
+          # silent. Round the read size down to whole 960-sample (3840-byte)
+          # batches. Sizes that already align are left untouched.
+          p = "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/AudioRecordHandle.kt"
+          raw = open(p, encoding="utf-8", newline="").read()
+          if "RDGEN_AUDIO_ALIGN" in raw:
+              print("already patched; nothing to do")
+          else:
+              # Match on LF-normalised text and restore the original line ending
+              # style on write, so Windows checkouts (core.autocrlf=true) and
+              # Linux runners (LF) both work.
+              crlf = "\r\n" in raw
+              s = raw.replace("\r\n", "\n")
+              decl_old = "        val bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
+              decl_new = "        var bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
+              anchor = "        audioReader = AudioReader(bufferSize, 4)\n"
+              if s.count(decl_old) != 1 or s.count(anchor) != 1:
+                  raise SystemExit(
+                      "audio frame-size patch: unexpected source layout (decl=%d anchor=%d)"
+                      % (s.count(decl_old), s.count(anchor))
+                  )
+              insert = (
+                  "        // RDGEN_AUDIO_ALIGN: Rust encodes in fixed 960-sample batches\n"
+                  "        // (audio_service.rs send_f32) and silently drops any buffer whose\n"
+                  "        // sample count is not a multiple of 960. getMinBufferSize() can\n"
+                  "        // return a power-of-two size (e.g. 131072 bytes -> 32768 samples,\n"
+                  "        // and 32768 % 960 == 128), which makes every frame undecodable.\n"
+                  "        val audioBatchBytes = 960 * 4\n"
+                  "        bufferSize = bufferSize / audioBatchBytes * audioBatchBytes\n"
+                  "        if (bufferSize <= 0) {\n"
+                  "            Log.d(logTag, \"get min buffer size fail!\")\n"
+                  "            return\n"
+                  "        }\n"
+              )
+              s = s.replace(decl_old, decl_new, 1).replace(anchor, insert + anchor, 1)
+              if crlf:
+                  s = s.replace("\n", "\r\n")
+              open(p, "w", encoding="utf-8", newline="").write(s)
+              print("audio frame-size patch applied (crlf=%s)" % crlf)
+          print("--- verification ---")
+          for line in open(p, encoding="utf-8").read().splitlines():
+              if "audioBatchBytes" in line or "RDGEN_AUDIO_ALIGN" in line:
+                  print(line.strip())
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |
