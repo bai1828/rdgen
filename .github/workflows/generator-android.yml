@@ -615,6 +615,21 @@ jobs:
         run: |
           sed -i 's/bind.mainGetLocalOption(key:\s*"show-scam-warning")/"N"/g' ./flutter/lib/mobile/pages/server_page.dart
 
+      - name: add Root Mode (su) to Android client
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          command: |
+            # Adds a "Root Mode" switch to the Share-screen permissions card.
+            # When su (Magisk / KernelSU) works it pre-approves MediaProjection
+            # and the accessibility service; otherwise nothing is persisted and
+            # the app keeps the normal permission flow.
+            wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/rootmode.py
+            python rootmode.py
+
       - name: fix connection delay
         continue-on-error: true
         if: ${{ env.delayFix == 'true' }}
