@@ -116,7 +116,7 @@ public final class RootHelper {
             // DisplayManager.createVirtualDisplay(...) is @hide, so it is absent
             // from android.jar; it also requires CAPTURE_VIDEO_OUTPUT. Call it
             // through reflection so this file compiles against the public SDK.
-            Object dm = displayManager();
+            Object dm = systemService("display");
             if (dm == null) {
                 Log.e(TAG, "[video] DisplayManager unavailable");
                 return false;
@@ -177,18 +177,55 @@ public final class RootHelper {
         }
     }
 
-    private static Object displayManager() {
+    /**
+     * Resolve the system Context. `ActivityThread.currentActivityThread()` is
+     * null in a bare app_process, so create the system thread first; fall back
+     * to the SystemServiceRegistry fetcher table if that is unavailable.
+     */
+    private static Object systemService(String name) {
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
-            Method current = at.getMethod("currentActivityThread");
-            Object thread = current.invoke(null);
+            Object thread;
+            try {
+                Method current = at.getMethod("currentActivityThread");
+                thread = current.invoke(null);
+            } catch (Throwable ignored) {
+                thread = null;
+            }
+            if (thread == null) {
+                Method systemMain = at.getMethod("systemMain");
+                systemMain.setAccessible(true);
+                thread = systemMain.invoke(null);
+                Log.i(TAG, "[system] ActivityThread.systemMain() created");
+            }
             Method getSystemContext = at.getMethod("getSystemContext");
-            Context ctx = (Context) getSystemContext.invoke(thread);
-            return ctx.getSystemService(Context.DISPLAY_SERVICE);
+            getSystemContext.setAccessible(true);
+            Object ctx = getSystemContext.invoke(thread);
+            if (ctx != null) {
+                Method getService = ctx.getClass().getMethod("getSystemService", String.class);
+                getService.setAccessible(true);
+                return getService.invoke(ctx, name);
+            }
         } catch (Throwable t) {
-            Log.e(TAG, "[video] system context failed", t);
-            return null;
+            Log.w(TAG, "[system] ActivityThread path failed: " + t);
         }
+        try {
+            Class<?> ssr = Class.forName("android.app.SystemServiceRegistry");
+            java.lang.reflect.Field f = ssr.getDeclaredField("SYSTEM_SERVICE_FETCHERS");
+            f.setAccessible(true);
+            java.util.Map<?, ?> fetchers = (java.util.Map<?, ?>) f.get(null);
+            Object fetcher = fetchers.get(name);
+            if (fetcher != null) {
+                Method getService = fetcher.getClass().getMethod("getService",
+                        Class.forName("android.app.ContextImpl"));
+                getService.setAccessible(true);
+                return getService.invoke(fetcher, (Object) null);
+            }
+            Log.e(TAG, "[system] no fetcher for " + name);
+        } catch (Throwable t) {
+            Log.e(TAG, "[system] SystemServiceRegistry path failed", t);
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- audio --
@@ -285,15 +322,30 @@ public final class RootHelper {
         }
     }
 
+    /**
+     * Android 14+ moved the injector to InputManagerGlobal; the old
+     * InputManager.getInstance() now throws. Try the new singleton first.
+     */
     private static Object inputManager() {
-        try {
-            Class<?> c = Class.forName("android.hardware.input.InputManager");
-            Method getInstance = c.getMethod("getInstance");
-            return getInstance.invoke(null);
-        } catch (Throwable t) {
-            Log.e(TAG, "[input] getInstance failed", t);
-            return null;
+        String[] classes = {
+                "android.hardware.input.InputManagerGlobal",
+                "android.hardware.input.InputManager",
+        };
+        for (String cn : classes) {
+            try {
+                Class<?> c = Class.forName(cn);
+                Method getInstance = c.getMethod("getInstance");
+                getInstance.setAccessible(true);
+                Object im = getInstance.invoke(null);
+                if (im != null) {
+                    Log.i(TAG, "[input] using " + cn);
+                    return im;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "[input] " + cn + " unavailable: " + t);
+            }
         }
+        return null;
     }
 
     private static boolean inject(Object im, InputEvent ev) {
