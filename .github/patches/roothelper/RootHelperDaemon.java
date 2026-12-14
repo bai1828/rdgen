@@ -236,7 +236,7 @@ public final class RootHelperDaemon {
         return t;
     }
 
-    private void createVideoSource() {
+    private void createVideoSource() throws Exception {
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4);
         Surface surface = imageReader.getSurface();
         Object displayManager = systemService("display");
