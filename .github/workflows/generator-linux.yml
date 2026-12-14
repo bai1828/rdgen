@@ -879,19 +879,19 @@ jobs:
         run: |
           cp ./res/rustdesk-${{ env.VERSION }}-0-x86_64.pkg.tar.zst ./output/${{ env.filename }}-${{ matrix.job.arch }}.pkg.tar.zst
 
-      - name: send file to rdgen server
+      - name: upload build output for rdgen (pull model)
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v4
+        uses: actions/upload-artifact@v7
         with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_wait_seconds: 15
-          shell: bash
-          command: |
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./output/${{ env.filename }}-${{ matrix.job.arch }}.deb" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./output/${{ env.filename }}-${{ matrix.job.arch }}.rpm" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./output/${{ env.filename }}-suse-${{ matrix.job.arch }}.rpm" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./output/${{ env.filename }}-${{ matrix.job.arch }}.pkg.tar.zst" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client || true
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}-pkg
+          path: |
+            ./output/${{ env.filename }}-${{ matrix.job.arch }}.deb
+            ./output/${{ env.filename }}-${{ matrix.job.arch }}.rpm
+            ./output/${{ env.filename }}-suse-${{ matrix.job.arch }}.rpm
+            ./output/${{ env.filename }}-${{ matrix.job.arch }}.pkg.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
 
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}
@@ -1050,16 +1050,15 @@ jobs:
           sudo mv "$src" "./$dest"
           popd
 
-      - name: send file to rdgen server
+      - name: upload build output for rdgen (pull model)
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v4
+        uses: actions/upload-artifact@v7
         with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_wait_seconds: 15
-          shell: bash
-          command: |
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./appimage/${{ env.filename }}-${{ matrix.job.arch }}.AppImage" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}-appimage
+          path: ./appimage/${{ env.filename }}-${{ matrix.job.arch }}.AppImage
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
           
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}
@@ -1221,16 +1220,15 @@ jobs:
             flatpak-builder --user --install-deps-from=flathub -y --force-clean --repo=repo ./build ./rustdesk.json
             flatpak build-bundle ./repo ${{ env.filename }}-${{ matrix.job.arch }}.flatpak "$BUNDLE_ID"
 
-      - name: send file to rdgen server
+      - name: upload build output for rdgen (pull model)
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v4
+        uses: actions/upload-artifact@v7
         with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_wait_seconds: 15
-          shell: bash
-          command: |
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./flatpak/${{ env.filename }}-${{ matrix.job.arch }}.flatpak" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}-flatpak
+          path: ./flatpak/${{ env.filename }}-${{ matrix.job.arch }}.flatpak
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
           
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}

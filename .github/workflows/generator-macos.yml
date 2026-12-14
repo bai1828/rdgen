@@ -806,17 +806,15 @@ jobs:
             exit 1
           fi
 
-      - name: send file to rdgen server
+      - name: upload build output for rdgen (pull model)
         if: ${{ env.rdgen == 'true' }}
-        shell: bash
-        run: |
-          curl -i -X POST \
-            -H "Content-Type: multipart/form-data" \
-            -H "Authorization: Bearer ${{ env.token }}" \
-            -F "file=@$GITHUB_WORKSPACE/${{ env.filename }}-${{ matrix.job.arch }}.dmg" \
-            -F "uuid=${{ env.uuid }}" \
-            "${{ secrets.GENURL }}/save_custom_client"
-        
+        uses: actions/upload-artifact@v7
+        with:
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}
+          path: ${{ env.filename }}-${{ matrix.job.arch }}.dmg
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
 
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}

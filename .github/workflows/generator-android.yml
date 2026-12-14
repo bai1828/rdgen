@@ -825,15 +825,10 @@ jobs:
               decl_old = "        val bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
               decl_new = "        var bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
               anchor = "        audioReader = AudioReader(bufferSize, 4)\n"
-              builder_anchor = (
-                  "                .setChannelMask(AUDIO_CHANNEL_MASK).build()\n"
-                  "        );\n"
-              )
-              if (s.count(decl_old) != 1 or s.count(anchor) != 1
-                      or s.count(builder_anchor) != 1):
+              if (s.count(decl_old) != 1 or s.count(anchor) != 1):
                   raise SystemExit(
-                      "audio patch: unexpected source layout (decl=%d anchor=%d builder=%d)"
-                      % (s.count(decl_old), s.count(anchor), s.count(builder_anchor))
+                      "audio frame-size patch: unexpected source layout (decl=%d anchor=%d)"
+                      % (s.count(decl_old), s.count(anchor))
                   )
               insert = (
                   "        // RDGEN_AUDIO_ALIGN: Rust encodes in fixed 960-sample batches\n"
@@ -847,25 +842,11 @@ jobs:
                   "            Log.d(logTag, \"get min buffer size fail!\")\n"
                   "            return\n"
                   "        }\n"
-                  "        // RDGEN_AUDIO_LATENCY: read() returns only once the whole buffer\n"
-                  "        // has filled, so a ~340 ms buffer arrives as one burst of 34\n"
-                  "        // AudioFrames followed by a matching silence gap. That gap is\n"
-                  "        // what is heard as heavy A/V desync. Read in 40 ms slices; the\n"
-                  "        // AudioRecord keeps buffering the rest.\n"
-                  "        val audioReadBytes = audioBatchBytes * 4\n"
-                  "        if (bufferSize > audioReadBytes) {\n"
-                  "            bufferSize = audioReadBytes\n"
-                  "        }\n"
               )
-              builder_insert = (
-                  "        // RDGEN_AUDIO_LATENCY: the capture buffer must be larger than the\n"
-                  "        // read slice, otherwise the short reads overrun and drop samples.\n"
-                  "        AudioRecord.getMinBufferSize(\n"
-                  "            AUDIO_SAMPLE_RATE, AUDIO_CHANNEL_MASK, AUDIO_ENCODING\n"
-                  "        ).takeIf { it > 0 }?.let { builder.setBufferSizeInBytes(it * 8) }\n"
-              )
+              # NOTE: shrinking the read size here was tried and made the stream
+              # stutter ("one burst, one gap"). Read granularity stays as upstream
+              # sized it; only the 960-sample alignment is enforced.
               s = s.replace(decl_old, decl_new, 1).replace(anchor, insert + anchor, 1)
-              s = s.replace(builder_anchor, builder_anchor + builder_insert, 1)
               if crlf:
                   s = s.replace("\n", "\r\n")
               open(p, "w", encoding="utf-8", newline="").write(s)
@@ -1100,7 +1081,7 @@ jobs:
           # Named per uuid AND arch: three matrix jobs run in parallel, so a
           # shared name would collide. RDGEN looks this up by uuid prefix and
           # pulls each architecture from its own artifact.
-          name: rdgen-apk-${{ env.uuid }}-${{ matrix.job.arch }}
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}
           path: ./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
           retention-days: 1
           if-no-files-found: error

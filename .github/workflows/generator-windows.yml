@@ -860,17 +860,20 @@ jobs:
         run: |
           mv ./SignOutput/rustdesk.msi "./SignOutput/${{ env.filename }}.msi" || echo "rustdesk"
 
-      - name: send file to rdgen server
+      - name: upload build output for rdgen (pull model)
+        # Same pull model as Android: the runner never posts to this server, so
+        # RDGEN does not need a public port. Only a fully successful leg uploads,
+        # so an unsigned / partial product is never handed out.
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v4
+        uses: actions/upload-artifact@v7
         with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_wait_seconds: 15
-          shell: bash
-          command: |
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.exe" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./SignOutput/${{ env.filename }}.msi" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client || true
+          name: rdgen-out-${{ env.uuid }}-${{ matrix.job.arch }}
+          path: |
+            ./SignOutput/${{ env.filename }}.exe
+            ./SignOutput/${{ env.filename }}.msi
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
 
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}

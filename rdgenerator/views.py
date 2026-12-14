@@ -554,9 +554,6 @@ def generator_view(request):
     })
 
 
-_ARTIFACT_PREFIX = 'rdgen-apk-'
-
-
 def _github_headers():
     return {
         'Accept': 'application/vnd.github+json',
@@ -565,12 +562,13 @@ def _github_headers():
     }
 
 
-_ARTIFACT_PREFIX = 'rdgen-apk-'
+# Every platform uploads its products as `rdgen-out-<uuid>-<arch>` artifacts, so
+# the runner never has to reach this server.
+_ARTIFACT_PREFIX = 'rdgen-out-'
 
-# The Android build is a three-architecture matrix with fail-fast disabled, so
-# one failing leg does not stop the others from uploading their APK. Therefore a
-# run is worth pulling as soon as it is *finished*, not only when the overall
-# conclusion happens to be "success".
+# The builds are matrices with fail-fast disabled, so one failing leg does not
+# stop the others from uploading. Therefore a run is worth pulling as soon as it
+# is *finished*, not only when the overall conclusion happens to be "success".
 _PULLABLE_STATUSES = ('success', 'failure', 'timed_out', 'cancelled')
 
 
