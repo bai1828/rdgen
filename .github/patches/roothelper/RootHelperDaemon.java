@@ -419,20 +419,31 @@ public final class RootHelperDaemon {
                     rec.startRecording();
                     Log.i(TAG, "audio started, readBytes=" + readBytes);
 
+                    // ENCODING_PCM_FLOAT must be read through the ByteBuffer
+                    // overload: the byte[] one returns ERROR_INVALID_OPERATION
+                    // on several devices, which is why the first build streamed
+                    // no audio at all.
+                    ByteBuffer direct = ByteBuffer.allocateDirect(readBytes);
                     byte[] raw = new byte[readBytes];
-                    ByteBuffer wrap = ByteBuffer.wrap(raw);
                     long lastLog = 0;
                     int chunks = 0;
+                    int readErrors = 0;
                     while (subscribed && running.get()) {
-                        int n = rec.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
+                        direct.clear();
+                        int n = rec.read(direct, readBytes, AudioRecord.READ_BLOCKING);
                         if (n <= 0) {
+                            if (n < 0 && readErrors++ < 3) {
+                                Log.e(TAG, "audio read error " + n);
+                            }
                             continue;
                         }
-                        int bytes = Math.min(n, raw.length);
+                        int bytes = Math.min(n, readBytes);
                         bytes = bytes / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES;
                         if (bytes <= 0) {
                             continue;
                         }
+                        direct.position(0);
+                        direct.get(raw, 0, bytes);
                         synchronized (output) {
                             output.writeByte(MSG_AUDIO);
                             output.writeInt(bytes);
