@@ -905,6 +905,37 @@ jobs:
           convert ./res/128x128.png -resize 200% ./flutter/assets/128x128@2x.png || true
           cp ./flutter/assets/icon.svg ./res/scalable.svg
 
+      - name: Point Gradle at Maven mirrors
+        shell: bash
+        run: |
+          # repo.maven.apache.org regularly answers 429 (Too Many Requests) to
+          # shared GitHub runners, which kills ':gradle:compileGroovy' before a
+          # single line of our code is compiled. An init script runs for every
+          # build in the invocation (including the included flutter_tools build)
+          # and lists the mirrors first, so Gradle never falls through to the
+          # rate-limited origin unless a mirror is missing the artifact.
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/init.gradle <<'EOF'
+          def mirrors = [
+              'https://maven.aliyun.com/repository/public',
+              'https://maven.aliyun.com/repository/google',
+              'https://maven.aliyun.com/repository/gradle-plugin',
+              'https://repo1.maven.org/maven2',
+          ]
+          def addMirrors = { handler ->
+              mirrors.each { m -> handler.maven { url m } }
+          }
+          allprojects {
+              buildscript { addMirrors(buildscript.repositories) }
+              addMirrors(repositories)
+          }
+          beforeSettings { settings ->
+              settings.pluginManagement { addMirrors(repositories) }
+          }
+          EOF
+          echo "gradle init script installed:"
+          cat ~/.gradle/init.gradle
+
       - name: Build rustdesk
         shell: bash
         env:
