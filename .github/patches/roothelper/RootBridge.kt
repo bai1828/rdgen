@@ -13,9 +13,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -72,8 +72,16 @@ object RootBridge {
         Thread(r, "rd-root-writer").apply { isDaemon = true }
     }
 
-    /** Released when a start attempt finishes, so callers can bounded-wait. */
-    @Volatile private var readyLatch = CountDownLatch(0)
+    /**
+     * Signalled whenever a start attempt finishes or a session ends, so callers
+     * can wait without a latch that an earlier stop() may already have released.
+     * (java.lang.Object maps to Any in Kotlin, which has no wait/notify.)
+     */
+    private val stateLock = ReentrantLock()
+    private val stateCond = stateLock.newCondition()
+
+    /** True while a start attempt is in flight. Guarded by [stateLock]. */
+    private var starting = false
 
     /** Guards against piling up prewarm attempts. */
     private val warming = AtomicBoolean(false)
@@ -106,8 +114,12 @@ object RootBridge {
         token = localToken
         port = localPort
 
-        val latch = CountDownLatch(1)
-        readyLatch = latch
+        stateLock.lock()
+        try {
+            starting = true
+        } finally {
+            stateLock.unlock()
+        }
 
         val cmd = "CLASSPATH=$dexPath app_process /system/bin " +
                 "com.carriez.roothelper.RootHelperDaemon " +
@@ -132,40 +144,75 @@ object RootBridge {
             }
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
-            latch.countDown()
+            finishStart(false)
             stop()
             return false
         }
 
         if (!connect()) {
             Log.e(TAG, "connect failed")
-            latch.countDown()
+            finishStart(false)
             stop()
             return false
         }
 
         isActive = true
         readerThread = thread(isDaemon = true, name = "rd-root-reader") { pump() }
-        latch.countDown()
+        finishStart(true)
         Log.i(TAG, "daemon session active on port $localPort")
         return true
+    }
+
+    private fun finishStart(ok: Boolean) {
+        stateLock.lock()
+        try {
+            starting = false
+            if (!ok) {
+                isActive = false
+            }
+            stateCond.signalAll()
+        } finally {
+            stateLock.unlock()
+        }
     }
 
     /**
      * Waits (bounded) for a start that is running on another thread.
      *
-     * MainService asks for this from the UI thread, where kicking off `su` and
-     * a socket connect would freeze the app, so the session is warmed up in the
-     * background and the caller only ever waits here.
+     * MainService asks for this from a capture callback, where kicking off `su`
+     * and a socket connect would freeze the app, so the session is warmed up in
+     * the background and the caller only ever waits here.
+     *
+     * A plain CountDownLatch was wrong here: stop() released the latch of the
+     * *previous* session, so a start that had only just begun looked finished
+     * and awaitActive() returned false 0.3 s before the daemon actually came up.
      */
     fun awaitActive(timeoutMs: Long): Boolean {
         if (isActive) {
             return true
         }
-        return try {
-            readyLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && isActive
-        } catch (ignored: InterruptedException) {
-            isActive
+        val deadline = System.currentTimeMillis() + timeoutMs
+        stateLock.lock()
+        try {
+            while (!isActive) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    return false
+                }
+                if (!starting) {
+                    // Nothing in flight yet: prewarm() may not have reached
+                    // start() so far, so poll in short slices.
+                    stateCond.await(minOf(remaining, 100L), TimeUnit.MILLISECONDS)
+                } else {
+                    stateCond.await(remaining, TimeUnit.MILLISECONDS)
+                }
+            }
+            return true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return isActive
+        } finally {
+            stateLock.unlock()
         }
     }
 
@@ -173,7 +220,13 @@ object RootBridge {
         Log.i(TAG, "stopping")
         isActive = false
         running.set(false)
-        readyLatch.countDown()
+        stateLock.lock()
+        try {
+            starting = false
+            stateCond.signalAll()
+        } finally {
+            stateLock.unlock()
+        }
         val oldSocket = socket
         val oldOut = out
         socket = null
