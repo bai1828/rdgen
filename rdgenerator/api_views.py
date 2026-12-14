@@ -4,7 +4,8 @@ import re
 from django.http import JsonResponse
 from django.conf import settings as _settings
 from .forms import HEX_COLOR_RE
-from .views import generate_custom_client, get_full_url, _get_run_status, _UUID_RE
+from .views import (generate_custom_client, get_full_url, _get_run_status,
+                    _UUID_RE, _ensure_outputs_fetched)
 from .versions import is_supported_version, latest_release_version
 
 
@@ -330,6 +331,9 @@ def api_status(request):
     # including on failure.
     created_files = []
     if _UUID_RE.match(uuid_val or ''):
+        # Pull model: on a successful run the products live in GitHub Actions
+        # artifacts, so fetch them before scanning the local directory.
+        _ensure_outputs_fetched(result.get('gh_run'), filename, platform)
         run_dir = os.path.join('exe', uuid_val)
         if os.path.isdir(run_dir):
             for name in sorted(os.listdir(run_dir)):

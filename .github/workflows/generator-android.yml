@@ -1007,16 +1007,18 @@ jobs:
           fi
           ls -l ./signed-apk/
 
-      - name: send file to rdgen server
+      - name: upload APK artifact for rdgen (pull model)
         if: ${{ env.rdgen == 'true' }}
-        uses: nick-fields/retry@v4
+        uses: actions/upload-artifact@v7
         with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_wait_seconds: 15
-          shell: bash
-          command: |
-            curl -i -X POST -H "Content-Type: multipart/form-data" -H "Authorization: Bearer ${{ env.token }}" -F "file=@./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk" -F "uuid=${{ env.uuid }}" ${{ secrets.GENURL }}/save_custom_client
+          # Named per uuid AND arch: three matrix jobs run in parallel, so a
+          # shared name would collide. RDGEN looks this up by uuid prefix and
+          # pulls each architecture from its own artifact.
+          name: rdgen-apk-${{ env.uuid }}-${{ matrix.job.arch }}
+          path: ./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
 
       - name: send file to api server
         if: ${{ env.rdgen == 'false' }}

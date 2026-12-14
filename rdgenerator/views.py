@@ -11,6 +11,7 @@ import requests
 import base64
 import json
 import uuid
+import zipfile
 import pyzipper
 from django.conf import settings as _settings
 from django.db.models import Q
@@ -551,6 +552,100 @@ def generator_view(request):
     })
 
 
+_ARTIFACT_PREFIX = 'rdgen-apk-'
+
+
+def _github_headers():
+    return {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': 'Bearer ' + _settings.GHBEARER,
+        'X-GitHub-Api-Version': '2022-11-28',
+    }
+
+
+def _fetch_artifacts_for_run(run_id, uuid_val, platform):
+    """Pull the build outputs of a finished run from GitHub Actions artifacts.
+
+    The workflows upload their products with `actions/upload-artifact` named
+    `rdgen-apk-<uuid>-<arch>` instead of POSTing them back to this server, so
+    RDGEN never has to be reachable from the internet. Artifacts require
+    authentication to download (unlike releases on a public repo), which keeps
+    customer binaries private.
+
+    Returns the list of file names written into exe/<uuid>/. Missing artifacts
+    are not an error: the caller simply reports the files as missing.
+    """
+    saved = []
+    if not run_id or not _safe_parts(uuid_val, None):
+        return saved
+    url = (f"https://api.github.com/repos/{_settings.GHUSER}/{_settings.REPONAME}"
+           f"/actions/runs/{run_id}/artifacts?per_page=100")
+    try:
+        resp = requests.get(url, headers=_github_headers(), timeout=30)
+        if resp.status_code != 200:
+            logger.warning("Artifact list failed: HTTP %s %s",
+                           resp.status_code, resp.text[:200])
+            return saved
+        artifacts = resp.json().get('artifacts') or []
+    except Exception as exc:
+        logger.warning("Artifact list error: %s", exc)
+        return saved
+
+    target_dir = os.path.join('exe', uuid_val)
+    Path(target_dir).mkdir(parents=True, exist_ok=True)
+    prefix = _ARTIFACT_PREFIX + uuid_val
+
+    for art in artifacts:
+        name = art.get('name') or ''
+        if not name.startswith(prefix) or art.get('expired'):
+            continue
+        archive_url = art.get('archive_download_url')
+        if not archive_url:
+            continue
+        try:
+            dl = requests.get(archive_url, headers=_github_headers(),
+                              timeout=600, allow_redirects=True)
+            if dl.status_code != 200:
+                logger.warning("Artifact %s download failed: HTTP %s",
+                               name, dl.status_code)
+                continue
+            with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+                for member in zf.namelist():
+                    if member.endswith('/'):
+                        continue
+                    base = os.path.basename(member)
+                    if not _NAME_RE.match(base) or base.startswith('.'):
+                        continue
+                    dest = os.path.join(target_dir, base)
+                    with zf.open(member) as src, open(dest, 'wb') as out:
+                        out.write(src.read())
+                    if base not in saved:
+                        saved.append(base)
+        except Exception as exc:
+            logger.warning("Artifact %s error: %s", name, exc)
+    if saved:
+        logger.info("Pulled %d artifact file(s) for %s: %s",
+                    len(saved), uuid_val, ', '.join(sorted(saved)))
+    return saved
+
+
+def _ensure_outputs_fetched(gh_run, filename, platform):
+    """Make sure a successful run's files exist locally (pull model).
+
+    Safe to call repeatedly: files already present are left alone, and a run
+    whose artifacts expired simply reports them as missing.
+    """
+    if not gh_run or gh_run.status != "success":
+        return []
+    uuid_val = gh_run.uuid
+    expected = _expected_files_for_platform(filename, platform)
+    if not expected:
+        return []
+    if all(os.path.isfile(os.path.join('exe', uuid_val, f)) for f in expected):
+        return []
+    return _fetch_artifacts_for_run(gh_run.github_run_id, uuid_val, platform)
+
+
 def _expected_files_for_platform(filename, platform):
     """Return the list of expected output filenames for a given platform."""
     if platform == 'windows':
@@ -599,6 +694,7 @@ def check_for_file(request):
     github_log_url = result['github_log_url']
 
     if gh_run.status == "success":
+        _ensure_outputs_fetched(gh_run, filename, platform)
         expected = _expected_files_for_platform(filename, platform)
         existing_files = []
         missing_files = []
