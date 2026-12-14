@@ -1076,7 +1076,12 @@ jobs:
           ls -l ./signed-apk/
 
       - name: upload APK artifact for rdgen (pull model)
-        if: ${{ env.rdgen == 'true' }}
+        # The three architectures run as independent matrix legs. A leg that
+        # built its APK but then failed signing or publishing must still hand
+        # the APK over, and a leg with no APK must not be treated as an error
+        # (that would mask the real failing step). RDGEN downloads whatever
+        # exists and reports the rest as missing.
+        if: ${{ always() && env.rdgen == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           # Named per uuid AND arch: three matrix jobs run in parallel, so a
@@ -1085,7 +1090,7 @@ jobs:
           name: rdgen-apk-${{ env.uuid }}-${{ matrix.job.arch }}
           path: ./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
           retention-days: 1
-          if-no-files-found: error
+          if-no-files-found: ignore
           compression-level: 0
 
       - name: send file to api server
@@ -1101,6 +1106,9 @@ jobs:
 
   deploy:
     needs: [build-rustdesk-android]
+    # Run even when one architecture's leg failed: the other legs still uploaded
+    # their APKs and RDGEN must be able to serve them.
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository

@@ -565,6 +565,15 @@ def _github_headers():
     }
 
 
+_ARTIFACT_PREFIX = 'rdgen-apk-'
+
+# The Android build is a three-architecture matrix with fail-fast disabled, so
+# one failing leg does not stop the others from uploading their APK. Therefore a
+# run is worth pulling as soon as it is *finished*, not only when the overall
+# conclusion happens to be "success".
+_PULLABLE_STATUSES = ('success', 'failure', 'timed_out', 'cancelled')
+
+
 def _fetch_artifacts_for_run(run_id, uuid_val, platform):
     """Pull the build outputs of a finished run from GitHub Actions artifacts.
 
@@ -632,12 +641,13 @@ def _fetch_artifacts_for_run(run_id, uuid_val, platform):
 
 
 def _ensure_outputs_fetched(gh_run, filename, platform):
-    """Make sure a successful run's files exist locally (pull model).
+    """Make sure the files a finished run produced exist locally (pull model).
 
     Safe to call repeatedly: files already present are left alone, and a run
-    whose artifacts expired simply reports them as missing.
+    whose artifacts expired simply reports them as missing. Partially failed
+    runs are pulled too, so the architectures that did build stay downloadable.
     """
-    if not gh_run or gh_run.status != "success":
+    if not gh_run or gh_run.status not in _PULLABLE_STATUSES:
         return []
     uuid_val = gh_run.uuid
     expected = _expected_files_for_platform(filename, platform)
@@ -695,7 +705,7 @@ def check_for_file(request):
     gh_run = result['gh_run']
     github_log_url = result['github_log_url']
 
-    if gh_run.status == "success":
+    if gh_run.status in _PULLABLE_STATUSES:
         _ensure_outputs_fetched(gh_run, filename, platform)
         expected = _expected_files_for_platform(filename, platform)
         existing_files = []
@@ -707,16 +717,27 @@ def check_for_file(request):
             else:
                 missing_files.append(f)
 
-        return render(request, 'generated.html', {
+        # A partially failed matrix run still has downloadable products; only
+        # fall back to the failure page when nothing at all was produced.
+        if existing_files or gh_run.status == "success":
+            return render(request, 'generated.html', {
+                'filename': filename,
+                'uuid': uuid,
+                'platform': platform,
+                'existing_files': existing_files,
+                'missing_files': missing_files,
+                'github_log_url': github_log_url,
+            })
+
+        return render(request, 'failure.html', {
+            'log_url': github_log_url,
             'filename': filename,
             'uuid': uuid,
             'platform': platform,
-            'existing_files': existing_files,
-            'missing_files': missing_files,
-            'github_log_url': github_log_url,
+            'status': gh_run.status
         })
-        
-    elif gh_run.status in ['failure', 'cancelled', 'timed_out', 'skipped', 'action_required']:
+
+    elif gh_run.status in ['skipped', 'action_required']:
         return render(request, 'failure.html', {
             'log_url': github_log_url, 
             'filename': filename, 
