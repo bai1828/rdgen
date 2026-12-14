@@ -184,6 +184,17 @@ public final class RootHelper {
      */
     private static Object systemService(String name) {
         try {
+            // ActivityThread.systemMain() requires a prepared main Looper in a
+            // bare app_process, otherwise it fails before getSystemContext().
+            try {
+                Class<?> looper = Class.forName("android.os.Looper");
+                Method prepareMain = looper.getMethod("prepareMainLooper");
+                prepareMain.setAccessible(true);
+                prepareMain.invoke(null);
+                Log.i(TAG, "[system] main looper prepared");
+            } catch (Throwable t) {
+                Log.w(TAG, "[system] prepareMainLooper failed: " + t);
+            }
             Class<?> at = Class.forName("android.app.ActivityThread");
             Object thread;
             try {
@@ -204,10 +215,16 @@ public final class RootHelper {
             if (ctx != null) {
                 Method getService = ctx.getClass().getMethod("getSystemService", String.class);
                 getService.setAccessible(true);
-                return getService.invoke(ctx, name);
+                Object svc = getService.invoke(ctx, name);
+                if (svc != null) {
+                    return svc;
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "[system] ActivityThread path failed: " + t);
+            if (t.getCause() != null) {
+                Log.w(TAG, "[system]   cause: " + t.getCause());
+            }
         }
         try {
             Class<?> ssr = Class.forName("android.app.SystemServiceRegistry");
@@ -219,11 +236,14 @@ public final class RootHelper {
                 Method getService = fetcher.getClass().getMethod("getService",
                         Class.forName("android.app.ContextImpl"));
                 getService.setAccessible(true);
-                return getService.invoke(fetcher, (Object) null);
+                Object svc = getService.invoke(fetcher, (Object) null);
+                if (svc != null) {
+                    return svc;
+                }
             }
             Log.e(TAG, "[system] no fetcher for " + name);
         } catch (Throwable t) {
-            Log.e(TAG, "[system] SystemServiceRegistry path failed", t);
+            Log.e(TAG, "[system] SystemServiceRegistry path failed: " + t);
         }
         return null;
     }
