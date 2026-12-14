@@ -616,6 +616,9 @@ jobs:
           sed -i 's/bind.mainGetLocalOption(key:\s*"show-scam-warning")/"N"/g' ./flutter/lib/mobile/pages/server_page.dart
 
       - name: add Root Mode (su) to Android client
+        # Gated on the RDGEN switch: without it the client must keep the stock
+        # permission card, with no "Root Mode" row at all.
+        if: env.rootMode == 'true'
         uses: nick-fields/retry@v4
         with:
           timeout_minutes: 5
@@ -624,9 +627,9 @@ jobs:
           shell: bash
           command: |
             # Adds a "Root Mode" switch to the Share-screen permissions card.
-            # When su (Magisk / KernelSU) works it pre-approves MediaProjection
-            # and the accessibility service; otherwise nothing is persisted and
-            # the app keeps the normal permission flow.
+            # When su (Magisk / KernelSU) works the helper process owns capture,
+            # audio and input; otherwise nothing is persisted and the app keeps
+            # the normal permission flow.
             wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/rootmode.py
             python rootmode.py
 
@@ -822,10 +825,15 @@ jobs:
               decl_old = "        val bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
               decl_new = "        var bufferSize = 2 * 4 * AudioRecord.getMinBufferSize(\n"
               anchor = "        audioReader = AudioReader(bufferSize, 4)\n"
-              if s.count(decl_old) != 1 or s.count(anchor) != 1:
+              builder_anchor = (
+                  "                .setChannelMask(AUDIO_CHANNEL_MASK).build()\n"
+                  "        );\n"
+              )
+              if (s.count(decl_old) != 1 or s.count(anchor) != 1
+                      or s.count(builder_anchor) != 1):
                   raise SystemExit(
-                      "audio frame-size patch: unexpected source layout (decl=%d anchor=%d)"
-                      % (s.count(decl_old), s.count(anchor))
+                      "audio patch: unexpected source layout (decl=%d anchor=%d builder=%d)"
+                      % (s.count(decl_old), s.count(anchor), s.count(builder_anchor))
                   )
               insert = (
                   "        // RDGEN_AUDIO_ALIGN: Rust encodes in fixed 960-sample batches\n"
@@ -839,8 +847,25 @@ jobs:
                   "            Log.d(logTag, \"get min buffer size fail!\")\n"
                   "            return\n"
                   "        }\n"
+                  "        // RDGEN_AUDIO_LATENCY: read() returns only once the whole buffer\n"
+                  "        // has filled, so a ~340 ms buffer arrives as one burst of 34\n"
+                  "        // AudioFrames followed by a matching silence gap. That gap is\n"
+                  "        // what is heard as heavy A/V desync. Read in 40 ms slices; the\n"
+                  "        // AudioRecord keeps buffering the rest.\n"
+                  "        val audioReadBytes = audioBatchBytes * 4\n"
+                  "        if (bufferSize > audioReadBytes) {\n"
+                  "            bufferSize = audioReadBytes\n"
+                  "        }\n"
+              )
+              builder_insert = (
+                  "        // RDGEN_AUDIO_LATENCY: the capture buffer must be larger than the\n"
+                  "        // read slice, otherwise the short reads overrun and drop samples.\n"
+                  "        AudioRecord.getMinBufferSize(\n"
+                  "            AUDIO_SAMPLE_RATE, AUDIO_CHANNEL_MASK, AUDIO_ENCODING\n"
+                  "        ).takeIf { it > 0 }?.let { builder.setBufferSizeInBytes(it * 8) }\n"
               )
               s = s.replace(decl_old, decl_new, 1).replace(anchor, insert + anchor, 1)
+              s = s.replace(builder_anchor, builder_anchor + builder_insert, 1)
               if crlf:
                   s = s.replace("\n", "\r\n")
               open(p, "w", encoding="utf-8", newline="").write(s)
@@ -908,33 +933,20 @@ jobs:
       - name: Point Gradle at Maven mirrors
         shell: bash
         run: |
-          # repo.maven.apache.org regularly answers 429 (Too Many Requests) to
-          # shared GitHub runners, which kills ':gradle:compileGroovy' before a
-          # single line of our code is compiled. An init script runs for every
-          # build in the invocation (including the included flutter_tools build)
-          # and lists the mirrors first, so Gradle never falls through to the
-          # rate-limited origin unless a mirror is missing the artifact.
-          mkdir -p ~/.gradle
-          cat > ~/.gradle/init.gradle <<'EOF'
-          def mirrors = [
-              'https://maven.aliyun.com/repository/public',
-              'https://maven.aliyun.com/repository/google',
-              'https://maven.aliyun.com/repository/gradle-plugin',
-              'https://repo1.maven.org/maven2',
-          ]
-          def addMirrors = { handler ->
-              mirrors.each { m -> handler.maven { url m } }
-          }
-          allprojects {
-              buildscript { addMirrors(buildscript.repositories) }
-              addMirrors(repositories)
-          }
-          beforeSettings { settings ->
-              settings.pluginManagement { addMirrors(repositories) }
-          }
-          EOF
-          echo "gradle init script installed:"
-          cat ~/.gradle/init.gradle
+          # repo.maven.apache.org answers 429 (Too Many Requests) to shared
+          # GitHub runners often enough that ':gradle:compileGroovy' dies while
+          # resolving javawriter/asm, before a line of our code is compiled.
+          #
+          # A global init script cannot be used for this: declaring project
+          # repositories inside builds that configure dependencyResolutionManagement
+          # makes Gradle abort with "Build was configured to prefer settings
+          # repositories over project repositories". So the existing
+          # `repositories {` blocks are patched in place instead, leaving the
+          # original entries behind as a fallback.
+          wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/gradle_mirrors.py
+          python gradle_mirrors.py
+          echo "--- settings.gradle after patching ---"
+          sed -n '1,25p' ./flutter/android/settings.gradle
 
       - name: Build rustdesk
         shell: bash
