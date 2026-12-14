@@ -82,6 +82,8 @@ public final class RootHelperDaemon {
     private AudioRecord audioRecord;
     private volatile DataOutputStream out;
     private volatile boolean subscribed = false;
+    private volatile Thread videoThread;
+    private volatile Thread audioThread;
 
     private RootHelperDaemon(int width, int height, int dpi, String token) {
         this.width = width;
@@ -129,20 +131,34 @@ public final class RootHelperDaemon {
         Log.i(TAG, "listening on 127.0.0.1:" + port);
         try {
             while (running.get()) {
-                Socket client = server.accept();
+                Socket client;
+                try {
+                    client = server.accept();
+                } catch (IOException io) {
+                    if (!running.get()) {
+                        break;
+                    }
+                    Log.w(TAG, "accept failed: " + io);
+                    continue;
+                }
                 Log.i(TAG, "client connected");
                 try {
                     handleClient(client);
                 } catch (Throwable t) {
                     Log.w(TAG, "client session ended: " + t);
                 } finally {
+                    // Only the session dies here: the daemon stays up so the app
+                    // can reconnect after a restart without paying for a new su
+                    // prompt.
+                    teardownSession();
                     closeQuietly(client);
-                    Log.i(TAG, "client disconnected");
+                    Log.i(TAG, "client disconnected, waiting for next");
                 }
             }
         } finally {
             closeQuietly(server);
-            shutdown();
+            teardownSession();
+            Log.i(TAG, "server loop exited");
         }
     }
 
@@ -169,19 +185,65 @@ public final class RootHelperDaemon {
         Log.i(TAG, "handshake ok");
 
         out = output;
-        subscribed = true;
         writeReady(output);
 
-        Thread audioThread = startAudio(output);
-        Thread videoThread = startVideo(output);
-        try {
-            readCommands(in);
-        } finally {
-            subscribed = false;
-            running.set(false);
-            out = null;
-            joinQuietly(audioThread);
-            joinQuietly(videoThread);
+        subscribed = true;
+        if (!startVideo(output)) {
+            Log.e(TAG, "video source unavailable, dropping session");
+            return;
+        }
+        startAudio(output);
+        Log.i(TAG, "session streaming");
+        readCommands(in);
+    }
+
+    /**
+     * Stops producers before tearing down their surfaces: releasing the
+     * VirtualDisplay while the ImageReader is still being written to (or the
+     * other way round) is what crashed the first build.
+     */
+    private void teardownSession() {
+        subscribed = false;
+        out = null;
+        joinQuietly(audioThread);
+        joinQuietly(videoThread);
+        audioThread = null;
+        videoThread = null;
+
+        if (virtualDisplay != null) {
+            try {
+                Method rel = virtualDisplay.getClass().getMethod("release");
+                rel.setAccessible(true);
+                rel.invoke(virtualDisplay);
+                Log.d(TAG, "virtual display released");
+            } catch (Throwable t) {
+                Log.w(TAG, "virtual display release failed: " + t);
+            }
+            virtualDisplay = null;
+        }
+        if (imageReader != null) {
+            try {
+                imageReader.setOnImageAvailableListener(null, null);
+            } catch (Throwable ignored) {
+            }
+            try {
+                imageReader.close();
+                Log.d(TAG, "image reader closed");
+            } catch (Throwable t) {
+                Log.w(TAG, "image reader close failed: " + t);
+            }
+            imageReader = null;
+        }
+        if (audioRecord != null) {
+            try {
+                audioRecord.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                audioRecord.release();
+            } catch (Throwable ignored) {
+            }
+            audioRecord = null;
         }
     }
 
@@ -220,20 +282,27 @@ public final class RootHelperDaemon {
 
     // ---------------------------------------------------------------- video --
 
-    private Thread startVideo(DataOutputStream output) {
+    /** Creates the capture source synchronously so failures surface early. */
+    private boolean startVideo(DataOutputStream output) {
+        try {
+            createVideoSource();
+        } catch (Throwable e) {
+            Log.e(TAG, "video source failed", e);
+            writeError(output, "video: " + e);
+            return false;
+        }
         Thread t = new Thread(new Runnable() {
             public void run() {
                 try {
-                    createVideoSource();
                     pumpVideo(output);
                 } catch (Throwable e) {
-                    Log.e(TAG, "video failed", e);
-                    writeError(output, "video: " + e);
+                    Log.e(TAG, "video pump failed", e);
                 }
             }
         }, "rd-video");
+        videoThread = t;
         t.start();
-        return t;
+        return true;
     }
 
     private void createVideoSource() throws Exception {
@@ -317,7 +386,7 @@ public final class RootHelperDaemon {
 
     // ---------------------------------------------------------------- audio --
 
-    private Thread startAudio(DataOutputStream output) {
+    private void startAudio(DataOutputStream output) {
         Thread t = new Thread(new Runnable() {
             public void run() {
                 AudioRecord rec = null;
@@ -394,8 +463,8 @@ public final class RootHelperDaemon {
                 }
             }
         }, "rd-audio");
+        audioThread = t;
         t.start();
-        return t;
     }
 
     // ---------------------------------------------------------------- input --
@@ -581,34 +650,7 @@ public final class RootHelperDaemon {
 
     private void shutdown() {
         running.set(false);
-        subscribed = false;
-        if (imageReader != null) {
-            try {
-                imageReader.close();
-            } catch (Throwable ignored) {
-            }
-            imageReader = null;
-        }
-        if (virtualDisplay != null) {
-            try {
-                Method rel = virtualDisplay.getClass().getMethod("release");
-                rel.setAccessible(true);
-                rel.invoke(virtualDisplay);
-            } catch (Throwable ignored) {
-            }
-            virtualDisplay = null;
-        }
-        if (audioRecord != null) {
-            try {
-                audioRecord.stop();
-            } catch (Throwable ignored) {
-            }
-            try {
-                audioRecord.release();
-            } catch (Throwable ignored) {
-            }
-            audioRecord = null;
-        }
+        teardownSession();
         Log.i(TAG, "stopped");
     }
 
