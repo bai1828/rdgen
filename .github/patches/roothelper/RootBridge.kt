@@ -1,6 +1,9 @@
 package com.carriez.flutter_hbb
 
+import android.content.Context
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.WindowManager
 import ffi.FFI
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -34,16 +37,18 @@ object RootBridge {
     private const val CONNECT_TIMEOUT_MS = 4000
     private const val HANDSHAKE_TIMEOUT_MS = 4000
 
-    private const val MSG_VIDEO = 'V'.code.toByte()
-    private const val MSG_AUDIO = 'A'.code.toByte()
-    private const val MSG_READY = 'R'.code.toByte()
-    private const val MSG_ERROR = 'E'.code.toByte()
-    private const val MSG_STOP = 'S'.code.toByte()
+    // Byte frame/command tags. Plain vals, not const: `.code.toByte()` is not a
+    // compile-time constant expression.
+    private val MSG_VIDEO = 'V'.code.toByte()
+    private val MSG_AUDIO = 'A'.code.toByte()
+    private val MSG_READY = 'R'.code.toByte()
+    private val MSG_ERROR = 'E'.code.toByte()
+    private val MSG_STOP = 'S'.code.toByte()
 
-    private const val CMD_TOUCH = 'T'.code.toByte()
-    private const val CMD_MOUSE = 'M'.code.toByte()
-    private const val CMD_KEY = 'K'.code.toByte()
-    private const val CMD_QUIT = 'Q'.code.toByte()
+    private val CMD_TOUCH = 'T'.code.toByte()
+    private val CMD_MOUSE = 'M'.code.toByte()
+    private val CMD_KEY = 'K'.code.toByte()
+    private val CMD_QUIT = 'Q'.code.toByte()
 
     @Volatile private var socket: Socket? = null
     @Volatile private var out: DataOutputStream? = null
@@ -123,7 +128,7 @@ object RootBridge {
         try {
             out?.let {
                 synchronized(it) {
-                    it.writeByte(CMD_QUIT)
+                    it.writeByte(CMD_QUIT.toInt())
                     it.writeInt(0)
                     it.flush()
                 }
@@ -179,19 +184,73 @@ object RootBridge {
     fun forwardKeyEvent(data: ByteArray): Boolean {
         return try {
             val proto = hbb.MessageOuterClass.KeyEvent.parseFrom(data)
-            val android: android.view.KeyEvent? =
-                KeyEventConverter.toAndroidKeyEvent(proto)
-            if (android == null) {
+            // KeyEventConverter lives in package hbb, not in this one.
+            val keyEvent: android.view.KeyEvent? =
+                hbb.KeyEventConverter.toAndroidKeyEvent(proto)
+            if (keyEvent == null) {
                 Log.d(TAG, "key event has no android equivalent, skipped")
                 false
             } else {
-                sendKey(android.action, android.keyCode, android.metaState)
+                sendKey(keyEvent.action, keyEvent.keyCode, keyEvent.metaState)
                 true
             }
         } catch (e: Exception) {
             Log.w(TAG, "forwardKeyEvent failed: $e")
             false
         }
+    }
+
+    /**
+     * Reads the real display size. The daemon runs as root and mirrors the
+     * physical display, so the app must ask for the same dimensions the stock
+     * pipeline would have used.
+     */
+    private fun screenSize(): Triple<Int, Int, Int> {
+        val ctx = RootAgent.context()
+        val fallbackDpi = 320
+        if (ctx == null) {
+            return Triple(720, 1280, fallbackDpi)
+        }
+        return try {
+            val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            var w: Int
+            var h: Int
+            var dpi: Int
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                w = bounds.width()
+                h = bounds.height()
+                dpi = ctx.resources.configuration.densityDpi
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                w = dm.widthPixels
+                h = dm.heightPixels
+                dpi = dm.densityDpi
+            }
+            Log.i(TAG, "display ${w}x${h} @${dpi}dpi")
+            Triple(w, h, dpi)
+        } catch (e: Exception) {
+            Log.w(TAG, "screenSize failed, using fallback", e)
+            Triple(720, 1280, fallbackDpi)
+        }
+    }
+
+    /**
+     * Starts a root session sized to the current display. Used by
+     * MainService before it would otherwise ask for MediaProjection.
+     */
+    fun startForCurrentDisplay(): Boolean {
+        if (isActive) {
+            return true
+        }
+        if (!RootAgent.isEnabled()) {
+            return false
+        }
+        val dex = ensureDexExtracted() ?: return false
+        val (w, h, dpi) = screenSize()
+        return start(dex, w, h, dpi)
     }
 
     private fun sendCommand(type: Byte, payload: ByteArray) {
@@ -253,6 +312,28 @@ object RootBridge {
         return false
     }
 
+    private var videoDirect: ByteBuffer? = null
+    private var audioDirect: ByteBuffer? = null
+
+    /**
+     * The JNI bridge reads frames with get_direct_buffer_address(), so a heap
+     * buffer from ByteBuffer.wrap() is rejected and no frame would ever reach
+     * Rust. Copy into a reused direct buffer instead.
+     */
+    private fun toDirect(cached: ByteBuffer?, src: ByteArray): ByteBuffer {
+        // Capacity must match exactly: the JNI side reads the frame length from
+        // get_direct_buffer_capacity(), not from limit().
+        var d = cached
+        if (d == null || d.capacity() != src.size) {
+            d = ByteBuffer.allocateDirect(src.size)
+        }
+        d.clear()
+        d.put(src)
+        d.position(0)
+        d.limit(src.size)
+        return d
+    }
+
     private fun pump() {
         val s = socket ?: return
         try {
@@ -268,12 +349,16 @@ object RootBridge {
                     MSG_VIDEO -> {
                         val buf = ByteArray(len)
                         input.readFully(buf)
-                        FFI.onVideoFrameUpdate(ByteBuffer.wrap(buf))
+                        val vd = toDirect(videoDirect, buf)
+                        videoDirect = vd
+                        FFI.onVideoFrameUpdate(vd)
                     }
                     MSG_AUDIO -> {
                         val buf = ByteArray(len)
                         input.readFully(buf)
-                        FFI.onAudioFrameUpdate(ByteBuffer.wrap(buf))
+                        val ad = toDirect(audioDirect, buf)
+                        audioDirect = ad
+                        FFI.onAudioFrameUpdate(ad)
                     }
                     MSG_ERROR -> {
                         val buf = ByteArray(len)

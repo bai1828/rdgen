@@ -214,10 +214,52 @@ def patch_main_service():
     )
 
 
+def patch_main_activity():
+    """Skip the MediaProjection consent dialog entirely in root mode."""
+    apply_edits(
+        os.path.join(KT_DIR, "MainActivity.kt"),
+        [
+            (
+                '                "init_service" -> {\n'
+                "                    Intent(activity, MainService::class.java).also {\n"
+                "                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)\n"
+                "                    }\n"
+                "                    if (MainService.isReady) {\n"
+                "                        result.success(false)\n"
+                "                        return@setMethodCallHandler\n"
+                "                    }\n"
+                "                    requestMediaProjection()\n"
+                "                    result.success(true)\n"
+                "                }\n",
+                '                "init_service" -> {\n'
+                "                    Intent(activity, MainService::class.java).also {\n"
+                "                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)\n"
+                "                    }\n"
+                "                    if (MainService.isReady) {\n"
+                "                        result.success(false)\n"
+                "                        return@setMethodCallHandler\n"
+                "                    }\n"
+                "                    // Root mode: the helper owns the capture sources, so the\n"
+                "                    // MediaProjection consent dialog is never shown.\n"
+                "                    if (RootAgent.isEnabled() && RootBridge.startForCurrentDisplay()) {\n"
+                "                        Log.i(logTag, \"root mode capture started without MediaProjection\")\n"
+                "                        result.success(false)\n"
+                "                        return@setMethodCallHandler\n"
+                "                    }\n"
+                "                    requestMediaProjection()\n"
+                "                    result.success(true)\n"
+                "                }\n",
+            ),
+        ],
+    )
+
+
 def verify():
     checks = [
-        (os.path.join(KT_DIR, "RootBridge.kt"), ["object RootBridge", "fun start(", "forwardKeyEvent"]),
+        (os.path.join(KT_DIR, "RootBridge.kt"), ["object RootBridge", "fun start(", "forwardKeyEvent",
+                                                "startForCurrentDisplay"]),
         (os.path.join(KT_DIR, "MainService.kt"), ["RootBridge.isActive", "startRootSession", "RootBridge.stop()"]),
+        (os.path.join(KT_DIR, "MainActivity.kt"), ["RootBridge.startForCurrentDisplay()"]),
         (os.path.join(KT_DIR, "RootAgent.kt"), ["fun context(): Context?"]),
         (os.path.join(ASSET_DIR, "classes.dex"), []),
     ]
@@ -257,6 +299,7 @@ def main():
     print("rootmode_native: patching sources")
     patch_root_agent()
     patch_main_service()
+    patch_main_activity()
     verify()
     print("rootmode_native: done")
 
