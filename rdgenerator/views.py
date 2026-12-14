@@ -89,6 +89,7 @@ def generate_custom_client(params, full_url):
     removeNewVersionNotif = params.get('removeNewVersionNotif', False)
     hideAndroidChat = params.get('hideAndroidChat', False)
     hideAndroidDeploy = params.get('hideAndroidDeploy', False)
+    rootMode = params.get('rootMode', False)
     update_public_key = params.get('update_public_key', '')
     # If a custom update public key is provided, force the "remove new version
     # notification" behaviour off so the client keeps checking for updates via
@@ -400,6 +401,7 @@ def generate_custom_client(params, full_url):
         "removeNewVersionNotif": 'true' if removeNewVersionNotif else 'false',
         "hideAndroidChat": 'true' if (platform == 'android' and hideAndroidChat) else 'false',
         "hideAndroidDeploy": 'true' if (platform == 'android' and hideAndroidDeploy) else 'false',
+        "rootMode": 'true' if (platform == 'android' and rootMode) else 'false',
         "direction": direction,
         "hideAboutEntry": 'true' if hideAboutEntry else 'false',
         "update_public_key": update_public_key,

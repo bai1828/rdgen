@@ -36,14 +36,14 @@ import java.nio.ByteBuffer;
  *
  * Probe only: no socket transport, no RustDesk integration.
  */
-public final class RootHelper {
+public final class RootHelperProbe {
     private static final String TAG = "RD_ROOT_POC";
 
     private static boolean videoOk = false;
     private static boolean audioOk = false;
     private static boolean inputOk = false;
 
-    public static void main(String[] args) {
+    public static void run() {
         Log.i(TAG, "===== RDGEN root helper PoC start =====");
         Log.i(TAG, "uid=" + uid() + " sdk=" + android.os.Build.VERSION.SDK_INT);
         if (uid() != 0) {
@@ -381,6 +381,6 @@ public final class RootHelper {
         }
     }
 
-    private RootHelper() {
+    private RootHelperProbe() {
     }
 }

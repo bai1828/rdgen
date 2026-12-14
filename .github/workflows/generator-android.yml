@@ -630,6 +630,43 @@ jobs:
             wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/rootmode.py
             python rootmode.py
 
+      - name: add Root Mode native pipeline (video/audio/input via root helper)
+        if: env.rootMode == 'true'
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 15
+          max_attempts: 2
+          retry_wait_seconds: 15
+          shell: bash
+          command: |
+            set -euo pipefail
+            PATCHES=.github/patches/roothelper
+            mkdir -p "$PATCHES"
+            BASE=https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches
+            for f in RootHelperDaemon.java RootHelperProbe.java RootBridge.kt; do
+              wget -q "$BASE/roothelper/$f" -O "$PATCHES/$f"
+            done
+            wget -q "$BASE/rootmode_native.py" -O rootmode_native.py
+
+            # Compile the daemon to a dex that ships inside the APK.
+            SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            AJAR=$(ls -d "$SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)
+            D8=$(ls -d "$SDK"/build-tools/*/d8 | sort -V | tail -n 1)
+            echo "android.jar=$AJAR"; echo "d8=$D8"
+            rm -rf build-roothelper && mkdir -p build-roothelper/classes build-roothelper/dex
+            javac -source 8 -target 8 -encoding UTF-8 \
+                  -bootclasspath "$AJAR" -classpath "$AJAR" \
+                  -d build-roothelper/classes \
+                  "$PATCHES/RootHelperDaemon.java" "$PATCHES/RootHelperProbe.java"
+            "$D8" --min-api 29 --lib "$AJAR" --output build-roothelper/dex \
+                  $(find build-roothelper/classes -name '*.class')
+            grep -aq RootHelperDaemon build-roothelper/dex/classes.dex
+            cp build-roothelper/dex/classes.dex "$PATCHES/roothelper.dex"
+            ls -l "$PATCHES/roothelper.dex"
+
+            export ROOTHELPER_SRC="$PWD/$PATCHES"
+            python rootmode_native.py
+
       - name: fix connection delay
         continue-on-error: true
         if: ${{ env.delayFix == 'true' }}

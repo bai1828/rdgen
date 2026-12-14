@@ -184,6 +184,8 @@ class GenerateForm(forms.Form):
     # Android only: hide the bottom-nav Chat tab and the Deploy entries.
     hideAndroidChat = forms.BooleanField(initial=False, required=False)
     hideAndroidDeploy = forms.BooleanField(initial=False, required=False)
+    # Android only: add a Root Mode switch that runs capture through su.
+    rootMode = forms.BooleanField(initial=False, required=False)
 
     def clean_iconfile(self):
         logger.info("checking icon")

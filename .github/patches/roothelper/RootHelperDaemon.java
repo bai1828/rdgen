@@ -1,0 +1,634 @@
+package com.carriez.roothelper;
+
+import android.content.Context;
+import android.graphics.ImageFormat;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaRecorder;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.InputEvent;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * RDGEN root helper daemon.
+ *
+ * Runs as uid 0 (launched with `su -c app_process ...`) and streams the raw
+ * material RustDesk needs, without touching MediaProjection or accessibility:
+ *
+ *   video - VirtualDisplay fed by an ImageReader (RGBA_8888), the same frame
+ *           shape the app already hands to FFI.onVideoFrameUpdate
+ *   audio - AudioRecord(REMOTE_SUBMIX) as f32 stereo 48 kHz, matching
+ *           FFI.onAudioFrameUpdate
+ *   input - reverse direction: the app sends touch/mouse/key events and the
+ *           daemon injects them through InputManagerGlobal
+ *
+ * The Rust pipeline is untouched: this only replaces where Kotlin gets frames.
+ *
+ * Transport: loopback TCP with a shared token, because a filesystem socket
+ * would need matching uid/permissions and an abstract socket depends on
+ * SELinux. Protocol is length-prefixed and defined below.
+ */
+public final class RootHelperDaemon {
+    private static final String TAG = "RD_ROOT_DAEMON";
+
+    /** Daemon -> app frame types. */
+    static final byte MSG_VIDEO = 'V';
+    static final byte MSG_AUDIO = 'A';
+    static final byte MSG_READY = 'R';
+    static final byte MSG_ERROR = 'E';
+    static final byte MSG_STOP = 'S';
+
+    /** App -> daemon command types. */
+    static final byte CMD_HELLO = 'H';
+    static final byte CMD_TOUCH = 'T';
+    static final byte CMD_MOUSE = 'M';
+    static final byte CMD_KEY = 'K';
+    static final byte CMD_QUIT = 'Q';
+
+    private static final int PROTOCOL_VERSION = 1;
+    private static final int AUDIO_RATE = 48000;
+    private static final int AUDIO_CHANNELS = 2;
+    /** RustDesk's Android audio encoder consumes exact 960-sample batches. */
+    private static final int AUDIO_BATCH_SAMPLES = 960;
+    private static final int AUDIO_BATCH_BYTES = AUDIO_BATCH_SAMPLES * 4;
+
+    private final AtomicBoolean running = new AtomicBoolean(true);
+    private final int width;
+    private final int height;
+    private final int dpi;
+    private final String token;
+
+    private ImageReader imageReader;
+    private Object virtualDisplay;
+    private AudioRecord audioRecord;
+    private volatile DataOutputStream out;
+    private volatile boolean subscribed = false;
+
+    private RootHelperDaemon(int width, int height, int dpi, String token) {
+        this.width = width;
+        this.height = height;
+        this.dpi = dpi;
+        this.token = token;
+    }
+
+    public static void main(String[] args) {
+        // --serve <port> <token> <width> <height> <dpi>
+        // --probe                       (diagnostic, logs RD_ROOT_POC)
+        try {
+            if (args.length > 0 && "--probe".equals(args[0])) {
+                RootHelperProbe.run();
+                return;
+            }
+            if (args.length < 6 || !"--serve".equals(args[0])) {
+                Log.e(TAG, "usage: --serve <port> <token> <w> <h> <dpi> | --probe");
+                return;
+            }
+            int port = Integer.parseInt(args[1]);
+            String token = args[2];
+            int w = Integer.parseInt(args[3]);
+            int h = Integer.parseInt(args[4]);
+            int dpi = Integer.parseInt(args[5]);
+            new RootHelperDaemon(w, h, dpi, token).serve(port);
+        } catch (Throwable t) {
+            Log.e(TAG, "fatal", t);
+        }
+    }
+
+    // --------------------------------------------------------------- server --
+
+    private void serve(int port) throws IOException {
+        Log.i(TAG, "starting: uid=" + uid() + " size=" + width + "x" + height
+                + " port=" + port);
+        if (uid() != 0) {
+            Log.e(TAG, "not root, refusing to start");
+            return;
+        }
+        prepareSystemContext();
+
+        ServerSocket server = new ServerSocket(port, 1,
+                InetAddress.getByName("127.0.0.1"));
+        Log.i(TAG, "listening on 127.0.0.1:" + port);
+        try {
+            while (running.get()) {
+                Socket client = server.accept();
+                Log.i(TAG, "client connected");
+                try {
+                    handleClient(client);
+                } catch (Throwable t) {
+                    Log.w(TAG, "client session ended: " + t);
+                } finally {
+                    closeQuietly(client);
+                    Log.i(TAG, "client disconnected");
+                }
+            }
+        } finally {
+            closeQuietly(server);
+            shutdown();
+        }
+    }
+
+    private void handleClient(Socket client) throws Exception {
+        client.setTcpNoDelay(true);
+        DataInputStream in = new DataInputStream(client.getInputStream());
+        DataOutputStream output = new DataOutputStream(client.getOutputStream());
+
+        // Handshake: version, token length, token.
+        int version = in.readInt();
+        int tokenLen = in.readInt();
+        if (tokenLen < 0 || tokenLen > 512) {
+            Log.e(TAG, "bad token length " + tokenLen);
+            return;
+        }
+        byte[] tokenBytes = new byte[tokenLen];
+        in.readFully(tokenBytes);
+        String gotToken = new String(tokenBytes, "UTF-8");
+        if (version != PROTOCOL_VERSION || !token.equals(gotToken)) {
+            Log.e(TAG, "handshake rejected (version=" + version + ")");
+            writeError(output, "handshake rejected");
+            return;
+        }
+        Log.i(TAG, "handshake ok");
+
+        out = output;
+        subscribed = true;
+        writeReady(output);
+
+        Thread audioThread = startAudio(output);
+        Thread videoThread = startVideo(output);
+        try {
+            readCommands(in);
+        } finally {
+            subscribed = false;
+            running.set(false);
+            out = null;
+            joinQuietly(audioThread);
+            joinQuietly(videoThread);
+        }
+    }
+
+    private void readCommands(DataInputStream in) {
+        try {
+            while (running.get() && subscribed) {
+                byte type = in.readByte();
+                int len = in.readInt();
+                if (len < 0 || len > 1 << 20) {
+                    Log.e(TAG, "bad command length " + len);
+                    return;
+                }
+                byte[] payload = new byte[len];
+                in.readFully(payload);
+                switch (type) {
+                    case CMD_TOUCH:
+                    case CMD_MOUSE:
+                        injectPointer(payload);
+                        break;
+                    case CMD_KEY:
+                        injectKey(payload);
+                        break;
+                    case CMD_QUIT:
+                        Log.i(TAG, "quit requested");
+                        return;
+                    default:
+                        Log.w(TAG, "unknown command " + (char) type);
+                }
+            }
+        } catch (EOFException eof) {
+            Log.i(TAG, "client closed");
+        } catch (Throwable t) {
+            Log.w(TAG, "command loop error: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------- video --
+
+    private Thread startVideo(DataOutputStream output) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    createVideoSource();
+                    pumpVideo(output);
+                } catch (Throwable e) {
+                    Log.e(TAG, "video failed", e);
+                    writeError(output, "video: " + e);
+                }
+            }
+        }, "rd-video");
+        t.start();
+        return t;
+    }
+
+    private void createVideoSource() {
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4);
+        Surface surface = imageReader.getSurface();
+        Object displayManager = systemService("display");
+        if (displayManager == null) {
+            throw new IllegalStateException("DisplayManager unavailable");
+        }
+        Method create = displayManager.getClass().getMethod("createVirtualDisplay",
+                String.class, int.class, int.class, int.class, Surface.class, int.class);
+        create.setAccessible(true);
+        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
+        virtualDisplay = create.invoke(displayManager, "rdgen-root", width, height,
+                dpi, surface, flags);
+        Log.i(TAG, "virtualDisplay=" + (virtualDisplay != null));
+        if (virtualDisplay == null) {
+            throw new IllegalStateException("createVirtualDisplay returned null");
+        }
+    }
+
+    private void pumpVideo(DataOutputStream output) {
+        byte[] packed = new byte[width * height * 4];
+        long lastLog = 0;
+        int sent = 0;
+        while (subscribed && running.get()) {
+            Image image = null;
+            try {
+                image = imageReader.acquireLatestImage();
+                if (image == null) {
+                    continue;
+                }
+                Image.Plane plane = image.getPlanes()[0];
+                ByteBuffer src = plane.getBuffer();
+                int rowStride = plane.getRowStride();
+                src.rewind();
+                int rowBytes = width * 4;
+                // ImageReader row stride can exceed width*4; repack so the app
+                // receives tightly packed RGBA, which is what
+                // FFI.onVideoFrameUpdate expects.
+                if (rowStride == rowBytes) {
+                    src.get(packed, 0, Math.min(packed.length, src.remaining()));
+                } else {
+                    for (int y = 0; y < height; y++) {
+                        int srcPos = y * rowStride;
+                        if (srcPos + rowBytes > src.limit()) {
+                            break;
+                        }
+                        src.position(srcPos);
+                        src.get(packed, y * rowBytes, rowBytes);
+                    }
+                }
+                synchronized (output) {
+                    output.writeByte(MSG_VIDEO);
+                    output.writeInt(packed.length);
+                    output.write(packed);
+                    output.flush();
+                }
+                sent++;
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastLog > 5000) {
+                    Log.i(TAG, "video frames sent=" + sent);
+                    lastLog = now;
+                }
+            } catch (IOException io) {
+                Log.w(TAG, "video write failed: " + io);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "video frame error: " + t);
+            } finally {
+                if (image != null) {
+                    try {
+                        image.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- audio --
+
+    private Thread startAudio(DataOutputStream output) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                AudioRecord rec = null;
+                try {
+                    int minBuf = AudioRecord.getMinBufferSize(AUDIO_RATE,
+                            AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_FLOAT);
+                    if (minBuf <= 0) {
+                        throw new IllegalStateException("getMinBufferSize=" + minBuf);
+                    }
+                    // Read whole 960-sample batches so Rust's Android encoder
+                    // never drops a frame for a non-multiple size.
+                    int readBytes = Math.max(AUDIO_BATCH_BYTES,
+                            minBuf / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES);
+                    if (readBytes <= 0) {
+                        readBytes = AUDIO_BATCH_BYTES;
+                    }
+                    rec = new AudioRecord.Builder()
+                            .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                                    .setSampleRate(AUDIO_RATE)
+                                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                                    .build())
+                            .setBufferSizeInBytes(readBytes * 2)
+                            .build();
+                    if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                        throw new IllegalStateException("state=" + rec.getState());
+                    }
+                    audioRecord = rec;
+                    rec.startRecording();
+                    Log.i(TAG, "audio started, readBytes=" + readBytes);
+
+                    byte[] raw = new byte[readBytes];
+                    ByteBuffer wrap = ByteBuffer.wrap(raw);
+                    long lastLog = 0;
+                    int chunks = 0;
+                    while (subscribed && running.get()) {
+                        int n = rec.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
+                        if (n <= 0) {
+                            continue;
+                        }
+                        int bytes = Math.min(n, raw.length);
+                        bytes = bytes / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES;
+                        if (bytes <= 0) {
+                            continue;
+                        }
+                        synchronized (output) {
+                            output.writeByte(MSG_AUDIO);
+                            output.writeInt(bytes);
+                            output.write(raw, 0, bytes);
+                            output.flush();
+                        }
+                        chunks++;
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastLog > 5000) {
+                            Log.i(TAG, "audio chunks sent=" + chunks);
+                            lastLog = now;
+                        }
+                    }
+                } catch (Throwable e) {
+                    Log.e(TAG, "audio failed", e);
+                    writeError(output, "audio: " + e);
+                } finally {
+                    if (rec != null) {
+                        try {
+                            rec.stop();
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            rec.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }, "rd-audio");
+        t.start();
+        return t;
+    }
+
+    // ---------------------------------------------------------------- input --
+
+    /**
+     * payload: [int mask][float x][float y][int screenW][int screenH]
+     * x/y arrive as normalised floats in 0..1 and are scaled here.
+     */
+    private void injectPointer(byte[] payload) {
+        try {
+            ByteBuffer b = ByteBuffer.wrap(payload);
+            int mask = b.getInt();
+            float nx = b.getFloat();
+            float ny = b.getFloat();
+            int sw = b.getInt();
+            int sh = b.getInt();
+            float x = nx * sw;
+            float y = ny * sh;
+            long now = SystemClock.uptimeMillis();
+            int action = mask;
+            MotionEvent ev = MotionEvent.obtain(now, now, action, x, y, 0);
+            boolean ok = inject(ev);
+            ev.recycle();
+            if (!ok) {
+                Log.w(TAG, "inject failed action=" + action);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "injectPointer error: " + t);
+        }
+    }
+
+    /** payload: [int action][int keyCode][int metaState] */
+    private void injectKey(byte[] payload) {
+        try {
+            ByteBuffer b = ByteBuffer.wrap(payload);
+            int action = b.getInt();
+            int keyCode = b.getInt();
+            int meta = b.getInt();
+            long now = SystemClock.uptimeMillis();
+            KeyEvent ev = new KeyEvent(now, now, action, keyCode, 0, meta);
+            boolean ok = inject(ev);
+            if (!ok) {
+                Log.w(TAG, "inject key failed code=" + keyCode);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "injectKey error: " + t);
+        }
+    }
+
+    private boolean inject(InputEvent ev) {
+        Object im = inputManager();
+        if (im == null) {
+            return false;
+        }
+        try {
+            Method m = im.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+            m.setAccessible(true);
+            Object r = m.invoke(im, ev, 0);
+            return Boolean.TRUE.equals(r);
+        } catch (Throwable t) {
+            Log.w(TAG, "inject error: " + t);
+            return false;
+        }
+    }
+
+    private volatile Object cachedInputManager;
+
+    private Object inputManager() {
+        if (cachedInputManager != null) {
+            return cachedInputManager;
+        }
+        String[] candidates = {
+                "android.hardware.input.InputManagerGlobal",
+                "android.hardware.input.InputManager",
+        };
+        for (String cn : candidates) {
+            try {
+                Class<?> c = Class.forName(cn);
+                Method getInstance = c.getMethod("getInstance");
+                getInstance.setAccessible(true);
+                Object im = getInstance.invoke(null);
+                if (im != null) {
+                    Log.i(TAG, "input via " + cn);
+                    cachedInputManager = im;
+                    return im;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "input " + cn + " unavailable: " + t);
+            }
+        }
+        return null;
+    }
+
+    // --------------------------------------------------------------- system --
+
+    /** Build the system context; required by DisplayManager.createVirtualDisplay. */
+    private void prepareSystemContext() {
+        try {
+            Looper.prepareMainLooper();
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thread = null;
+            try {
+                Method current = at.getMethod("currentActivityThread");
+                thread = current.invoke(null);
+            } catch (Throwable ignored) {
+            }
+            if (thread == null) {
+                Method systemMain = at.getMethod("systemMain");
+                systemMain.setAccessible(true);
+                thread = systemMain.invoke(null);
+                Log.i(TAG, "ActivityThread.systemMain() created");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "prepareSystemContext failed: " + t);
+        }
+    }
+
+    private Object systemService(String name) {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Method current = at.getMethod("currentActivityThread");
+            Object thread = current.invoke(null);
+            if (thread == null) {
+                Method systemMain = at.getMethod("systemMain");
+                systemMain.setAccessible(true);
+                thread = systemMain.invoke(null);
+            }
+            Method getSystemContext = at.getMethod("getSystemContext");
+            getSystemContext.setAccessible(true);
+            Object ctx = getSystemContext.invoke(thread);
+            if (ctx != null) {
+                Method getService = ctx.getClass().getMethod("getSystemService", String.class);
+                getService.setAccessible(true);
+                Object svc = getService.invoke(ctx, name);
+                if (svc != null) {
+                    return svc;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "systemService(" + name + ") failed: " + t);
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------- plumbing --
+
+    private static int uid() {
+        try {
+            Method m = Class.forName("android.os.Process").getMethod("myUid");
+            return (Integer) m.invoke(null);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static void writeReady(DataOutputStream output) {
+        try {
+            synchronized (output) {
+                output.writeByte(MSG_READY);
+                output.writeInt(4);
+                output.writeInt(PROTOCOL_VERSION);
+                output.flush();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void writeError(DataOutputStream output, String message) {
+        try {
+            byte[] body = message.getBytes("UTF-8");
+            synchronized (output) {
+                output.writeByte(MSG_ERROR);
+                output.writeInt(body.length);
+                output.write(body);
+                output.flush();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void shutdown() {
+        running.set(false);
+        subscribed = false;
+        if (imageReader != null) {
+            try {
+                imageReader.close();
+            } catch (Throwable ignored) {
+            }
+            imageReader = null;
+        }
+        if (virtualDisplay != null) {
+            try {
+                Method rel = virtualDisplay.getClass().getMethod("release");
+                rel.setAccessible(true);
+                rel.invoke(virtualDisplay);
+            } catch (Throwable ignored) {
+            }
+            virtualDisplay = null;
+        }
+        if (audioRecord != null) {
+            try {
+                audioRecord.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                audioRecord.release();
+            } catch (Throwable ignored) {
+            }
+            audioRecord = null;
+        }
+        Log.i(TAG, "stopped");
+    }
+
+    private static void joinQuietly(Thread t) {
+        if (t == null) {
+            return;
+        }
+        try {
+            t.join(2000);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (Throwable ignored) {
+        }
+    }
+}
