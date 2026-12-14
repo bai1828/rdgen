@@ -856,6 +856,49 @@ jobs:
               if "audioBatchBytes" in line or "RDGEN_AUDIO_ALIGN" in line:
                   print(line.strip())
 
+      - name: fix android audio poll interval (root mode)
+        if: env.rootMode == 'true'
+        shell: python
+        run: |
+          # The Android audio loop drains the single-slot raw mailbox and then
+          # sleeps 100 ms when it is empty. The root helper feeds 40 ms chunks,
+          # so two out of three were overwritten before being read and the
+          # client heard chopped, unintelligible audio. Poll every 20 ms instead
+          # (50 wakeups/s, negligible cost).
+          p = "src/server/audio_service.rs"
+          raw = open(p, encoding="utf-8", newline="").read()
+          if "RDGEN_AUDIO_POLL" in raw:
+              print("already patched; nothing to do")
+          else:
+              crlf = "\r\n" in raw
+              s = raw.replace("\r\n", "\n")
+              old = (
+                  "                send_f32(data, &mut encoder, &sp);\n"
+                  "            } else {\n"
+                  "                hbb_common::sleep(0.1).await;\n"
+                  "            }\n"
+              )
+              new = (
+                  "                send_f32(data, &mut encoder, &sp);\n"
+                  "            } else {\n"
+                  "                // RDGEN_AUDIO_POLL: was 0.1 s; the 40 ms root helper\n"
+                  "                // chunks overwrote each other in the single slot.\n"
+                  "                hbb_common::sleep(0.02).await;\n"
+                  "            }\n"
+              )
+              if s.count(old) != 1:
+                  raise SystemExit(
+                      "audio poll patch: anchor matched %d (expected 1)" % s.count(old)
+                  )
+              s = s.replace(old, new, 1)
+              if crlf:
+                  s = s.replace("\n", "\r\n")
+              open(p, "w", encoding="utf-8", newline="").write(s)
+              print("audio poll patch applied (crlf=%s)" % crlf)
+          for line in open(p, encoding="utf-8").read().splitlines():
+              if "RDGEN_AUDIO_POLL" in line or "sleep(0.02)" in line:
+                  print(line.strip())
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |

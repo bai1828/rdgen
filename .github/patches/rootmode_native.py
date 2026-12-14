@@ -194,6 +194,12 @@ def patch_main_service():
                 "                // audio flag is false - which is why root mode had\n"
                 "                // video but no sound.\n"
                 "                FFI.setFrameRawEnable(\"audio\", true)\n"
+                "                // The accessibility service is the only thing that\n"
+                "                // normally flips enable-keyboard (FFI.setInputServiceOpen).\n"
+                "                // Without it the connection is built with keyboard=false\n"
+                "                // and Rust drops every pointer event on Android, which is\n"
+                "                // why the session was view-only.\n"
+                "                FFI.setInputServiceOpen(true)\n"
                 "                MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)\n"
                 "                checkMediaPermission()\n"
                 "                return true\n"
@@ -212,9 +218,21 @@ def patch_main_service():
                 "            // back, so the card would otherwise keep showing \"stop\n"
                 "            // service\" after the session ended.\n"
                 "            FFI.setFrameRawEnable(\"audio\", false)\n"
+                "            if (!InputService.isOpen) {\n"
+                "                FFI.setInputServiceOpen(false)\n"
+                "            }\n"
                 "            _isReady = false\n"
                 "            checkMediaPermission()\n"
                 "        }\n",
+            ),
+            # --- root mode supplies input without the accessibility service ---
+            (
+                "        FFI.setInputServiceOpen(InputService.isOpen)\n",
+                "        // Root mode injects input from the helper, so the accessibility\n"
+                "        // service must not be the only thing that can enable it: this call\n"
+                "        // persists enable-keyboard and it happens on every service start,\n"
+                "        // before any client connects and builds its Connection.\n"
+                "        FFI.setInputServiceOpen(InputService.isOpen || RootAgent.isEnabled())\n",
             ),
             # --- input state: root mode injects without accessibility ---
             (
