@@ -67,7 +67,7 @@ jobs:
           javac -source 8 -target 8 -encoding UTF-8 \
                 -bootclasspath "$AJAR" -classpath "$AJAR" \
                 -d "$OUT/classes" \
-                "$SRC/RootHelper.java" 2>&1 | tee javac.log || {
+                "$SRC/RootHelperDaemon.java" "$SRC/RootHelperProbe.java" 2>&1 | tee javac.log || {
                   echo "::error::javac failed"; exit 1; }
 
           find "$OUT/classes" -name '*.class' -print
@@ -95,7 +95,7 @@ jobs:
       - name: Upload dex
         uses: actions/upload-artifact@v7
         with:
-          name: roothelper-poc-dex
+          name: roothelper-dex
           path: build-poc/dex/classes.dex
           retention-days: 7
           if-no-files-found: error
