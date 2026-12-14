@@ -53,6 +53,34 @@ object RootAgent {
     private const val KEY_ENABLED = "enabled"
     private const val SU_TIMEOUT_SEC = 8L
 
+    /**
+     * The first `su` of a session is what makes KernelSU / Magisk show its
+     * authorisation dialog, and that needs a human to tap it. Every later call
+     * has already been granted and returns immediately.
+     */
+    private const val SU_PROMPT_TIMEOUT_SEC = 45L
+
+    /**
+     * Every entry point a KernelSU or Magisk install may expose. They are tried
+     * in order on the first call and the first one that answers `uid=0` is kept
+     * for the rest of the session, because the layouts differ per release.
+     */
+    private val SU_CANDIDATES = listOf(
+        "su",
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/debug_ramdisk/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ksud",
+        "magisk"
+    )
+
+    @Volatile private var suPrefix: List<String>? = null
+
+    /** First failure line seen by the last probe, reported back to the UI. */
+    @Volatile private var lastProbeError: String = ""
+
     private var appContext: Context? = null
 
     fun init(context: Context) {
@@ -69,54 +97,88 @@ object RootAgent {
         prefs()?.edit()?.putBoolean(KEY_ENABLED, value)?.apply()
     }
 
-    private fun runSu(command: String): Pair<Boolean, String> {
+    private fun runSu(prefix: List<String>, command: String, timeoutSec: Long): Pair<Boolean, String> {
         return try {
-            val process = ProcessBuilder("su", "-c", command)
+            val process = ProcessBuilder(prefix + listOf("-c", command))
                 .redirectErrorStream(true)
                 .start()
             val output = process.inputStream.bufferedReader().use { it.readText() }
-            if (!process.waitFor(SU_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            if (!process.waitFor(timeoutSec, TimeUnit.SECONDS)) {
                 process.destroy()
                 Log.w(LOG_TAG, "su timed out: " + command)
-                false to ""
+                false to "timeout"
             } else {
                 (process.exitValue() == 0) to output
             }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "su unavailable for: " + command, e)
-            false to ""
+            // error=13 means the path exists but exec was refused (not
+            // allow-listed, or the manager's daemon is not running).
+            Log.w(LOG_TAG, "su unavailable via " + prefix.joinToString(" ") + ": " + e.message)
+            false to (e.message ?: e.toString())
         }
-    }
-
-    /** True only when su runs and really yields uid 0. */
-    fun probe(): Boolean {
-        val (ok, output) = runSu("id")
-        val rooted = ok && output.contains("uid=0")
-        Log.d(LOG_TAG, "probe ok=" + ok + " rooted=" + rooted)
-        return rooted
     }
 
     /**
-     * Enables root mode. Returns false, and persists nothing, when su is not
-     * usable, so the caller can stay on the normal permission path.
+     * Finds a working `su`. The first attempt uses a long timeout so the
+     * KernelSU dialog actually has time to appear and be tapped; a denial or a
+     * missing binary is remembered in [lastProbeError] for the caller.
      */
-    fun enable(packageName: String): Boolean {
-        if (!probe()) {
-            Log.w(LOG_TAG, "enable rejected: su unavailable")
-            return false
+    private fun findSu(): List<String>? {
+        suPrefix?.let { return it }
+        val failures = StringBuilder()
+        for (candidate in SU_CANDIDATES) {
+            val prefix = listOf(candidate)
+            val (ok, output) = runSu(prefix, "id", SU_PROMPT_TIMEOUT_SEC)
+            val rooted = ok && output.contains("uid=0")
+            Log.d(LOG_TAG, "probe " + candidate + " ok=" + ok + " rooted=" + rooted)
+            if (rooted) {
+                suPrefix = prefix
+                lastProbeError = ""
+                Log.i(LOG_TAG, "using su entry point: " + candidate)
+                return prefix
+            }
+            if (failures.isNotEmpty()) {
+                failures.append("; ")
+            }
+            failures.append(candidate).append(": ").append(output.trim().take(80))
         }
-        // Pre-approve screen capture so the consent dialog auto-passes.
-        runSu("appops set " + packageName + " PROJECT_MEDIA allow")
+        lastProbeError = failures.toString()
+        Log.w(LOG_TAG, "no usable su: " + lastProbeError)
+        return null
+    }
+
+    /** True only when su runs and really yields uid 0. */
+    fun probe(): Boolean = findSu() != null
+
+    /**
+     * Enables root mode. On failure nothing is persisted, the reason is
+     * returned to the UI and the caller stays on the normal permission path.
+     */
+    fun enable(packageName: String): Map<String, Any> {
+        suPrefix = null
+        val prefix = findSu()
+            ?: run {
+                setEnabled(false)
+                return mapOf<String, Any>(
+                    "ok" to false,
+                    "reason" to ("su: " + lastProbeError.ifEmpty { "not available" })
+                )
+            }
+        // Pre-approve screen capture so a fallback consent dialog auto-passes.
+        val (appopsOk, appopsOut) =
+            runSu(prefix, "appops set " + packageName + " PROJECT_MEDIA allow", SU_TIMEOUT_SEC)
+        Log.d(LOG_TAG, "appops ok=" + appopsOk + " out=" + appopsOut.trim())
         // Accessibility is deliberately left untouched: root mode injects input
         // from the helper process, so enabling the service here would only
         // fight the user's own choice to keep accessibility off.
         setEnabled(true)
         Log.d(LOG_TAG, "root mode enabled")
-        return true
+        return mapOf<String, Any>("ok" to true, "reason" to "")
     }
 
     fun disable(): Boolean {
         setEnabled(false)
+        suPrefix = null
         Log.d(LOG_TAG, "root mode disabled, back to the normal permission flow")
         return true
     }
@@ -263,10 +325,15 @@ def main():
                 "      _rootModeOk = false;\n"
                 "      await checkAndroidPermission();\n"
                 "    } else {\n"
-                "      final ok = await parent.target?.invokeMethod(\"root_mode_enable\");\n"
-                "      _rootModeOk = ok == true;\n"
+                "      final res = await parent.target?.invokeMethod(\"root_mode_enable\");\n"
+                "      _rootModeOk = res is Map && res[\"ok\"] == true;\n"
                 "      if (!_rootModeOk) {\n"
-                "        showToast('${translate(\"Failed\")}: su');\n"
+                "        // Surface why: missing su, a denied KernelSU prompt, or a\n"
+                "        // manager daemon that never showed one.\n"
+                "        final reason = (res is Map ? res[\"reason\"] : null)?.toString();\n"
+                "        showToast(reason == null || reason.isEmpty\n"
+                "            ? '${translate(\"Failed\")}: su'\n"
+                "            : '${translate(\"Failed\")}: ' + reason);\n"
                 "      } else {\n"
                 "        await _applyRootManagedPermissions();\n"
                 "        // Unattended: bring the host up now instead of waiting for a tap.\n"
