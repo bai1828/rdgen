@@ -177,12 +177,21 @@ def patch_main_service():
                 "        // Root mode: the daemon already owns the capture sources, so no\n"
                 "        // MediaProjection consent is needed and video/audio must not be\n"
                 "        // started twice.\n"
-                "        if (RootAgent.isEnabled() && startRootSession()) {\n"
-                "            _isStart = true\n"
-                "            FFI.setFrameRawEnable(\"video\", true)\n"
-                "            MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)\n"
-                "            checkMediaPermission()\n"
-                "            return true\n"
+                "        if (RootAgent.isEnabled()) {\n"
+                "            // The stock path publishes the screen size through\n"
+                "            // updateScreenInfo (which also calls FFI.refreshScreen) and\n"
+                "            // marks the media permission ready in replaceMediaProjection.\n"
+                "            // Without both, the daemon is sized from a stale SCREEN_INFO\n"
+                "            // and the peer sits forever at \"waiting for connection\".\n"
+                "            updateScreenInfo(resources.configuration.orientation)\n"
+                "            if (startRootSession()) {\n"
+                "                _isReady = true\n"
+                "                _isStart = true\n"
+                "                FFI.setFrameRawEnable(\"video\", true)\n"
+                "                MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)\n"
+                "                checkMediaPermission()\n"
+                "                return true\n"
+                "            }\n"
                 "        }\n",
             ),
             # --- stop: tear the session down with the service ---
@@ -191,7 +200,14 @@ def patch_main_service():
                 "        Log.d(logTag, \"Stop Capture\")\n",
                 "    fun stopCapture() {\n"
                 "        Log.d(logTag, \"Stop Capture\")\n"
-                "        RootBridge.stop()\n",
+                "        RootBridge.stop()\n"
+                "        if (RootAgent.isEnabled()) {\n"
+                "            // Root mode has no MediaProjection callback to flip this\n"
+                "            // back, so the card would otherwise keep showing \"stop\n"
+                "            // service\" after the session ended.\n"
+                "            _isReady = false\n"
+                "            checkMediaPermission()\n"
+                "        }\n",
             ),
             # --- helper implementations appended before the final brace of the class ---
             (
@@ -216,9 +232,9 @@ def patch_main_service():
             (
                 "    private var _isStart = false // screen capture start status\n",
                 "    private var _isStart = false // screen capture start status\n"
-                "        // Long enough for a warm app_process handshake, short enough that\n"
-                "        // a failing helper cannot stall the remote session.\n"
-                "        private val ROOT_SESSION_WAIT_MS = 3000L\n",
+                "        // Long enough for a cold `su` + app_process start, which the\n"
+                "        // first client of a session pays for.\n"
+                "        private val ROOT_SESSION_WAIT_MS = 8000L\n",
             ),
         ],
     )
