@@ -1,0 +1,101 @@
+name: root helper PoC (privileged capture probe)
+
+# Compiles RootHelper.java into a classes.dex and uploads it. Nothing about the
+# RustDesk app is changed: the dex is pushed to a rooted device and launched by
+# hand with `su -c app_process`, which is exactly how the real root helper will
+# run.
+#
+# Results come back as logcat lines tagged RD_ROOT_POC.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform_jar:
+        description: 'android.jar platform to compile against (blank = newest installed)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-dex:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build classes.dex
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Locate the Android SDK shipped with the runner image.
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK=$SDK"
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK not found at $SDK"
+            exit 1
+          fi
+
+          # Pick the requested platform jar, or the highest installed one.
+          if [ -n "${{ inputs.platform_jar }}" ]; then
+            AJAR="$SDK/platforms/${{ inputs.platform_jar }}/android.jar"
+          else
+            AJAR=$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null \
+                   | sort -V | tail -n 1)
+          fi
+          if [ -z "${AJAR:-}" ] || [ ! -f "$AJAR" ]; then
+            echo "::error::android.jar not found (tried '$AJAR')"
+            ls "$SDK/platforms" || true
+            exit 1
+          fi
+          echo "android.jar=$AJAR"
+
+          SRC=.github/patches/roothelper
+          OUT=build-poc
+          mkdir -p "$OUT/classes" "$OUT/dex"
+
+          # Target Java 8 bytecode so d8 accepts it without desugaring surprises.
+          javac -source 8 -target 8 -encoding UTF-8 \
+                -bootclasspath "$AJAR" -classpath "$AJAR" \
+                -d "$OUT/classes" \
+                "$SRC/RootHelper.java" 2>&1 | tee javac.log || {
+                  echo "::error::javac failed"; exit 1; }
+
+          find "$OUT/classes" -name '*.class' -print
+
+          # d8 lives in build-tools.
+          D8=$(ls -d "$SDK"/build-tools/*/d8 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "${D8:-}" ] || [ ! -x "$D8" ]; then
+            echo "::error::d8 not found in $SDK/build-tools"
+            ls "$SDK/build-tools" || true
+            exit 1
+          fi
+          echo "d8=$D8"
+
+          "$D8" --min-api 29 --lib "$AJAR" --output "$OUT/dex" \
+                $(find "$OUT/classes" -name '*.class')
+
+          ls -l "$OUT/dex"
+          # Sanity check: the entry class must be inside the dex.
+          if ! grep -aq 'RootHelper' "$OUT/dex/classes.dex"; then
+            echo "::error::RootHelper missing from classes.dex"
+            exit 1
+          fi
+          echo "dex built: $(stat -c%s "$OUT/dex/classes.dex") bytes"
+
+      - name: Upload dex
+        uses: actions/upload-artifact@v7
+        with:
+          name: roothelper-poc-dex
+          path: build-poc/dex/classes.dex
+          retention-days: 7
+          if-no-files-found: error
