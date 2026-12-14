@@ -188,6 +188,12 @@ def patch_main_service():
                 "                _isReady = true\n"
                 "                _isStart = true\n"
                 "                FFI.setFrameRawEnable(\"video\", true)\n"
+                "                // AudioRecordHandle does this through\n"
+                "                // acquireAudioFramePublisher(); the helper has no such\n"
+                "                // handle, and scrap drops every frame while the raw\n"
+                "                // audio flag is false - which is why root mode had\n"
+                "                // video but no sound.\n"
+                "                FFI.setFrameRawEnable(\"audio\", true)\n"
                 "                MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)\n"
                 "                checkMediaPermission()\n"
                 "                return true\n"
@@ -205,8 +211,31 @@ def patch_main_service():
                 "            // Root mode has no MediaProjection callback to flip this\n"
                 "            // back, so the card would otherwise keep showing \"stop\n"
                 "            // service\" after the session ended.\n"
+                "            FFI.setFrameRawEnable(\"audio\", false)\n"
                 "            _isReady = false\n"
                 "            checkMediaPermission()\n"
+                "        }\n",
+            ),
+            # --- input state: root mode injects without accessibility ---
+            (
+                "        Handler(Looper.getMainLooper()).post {\n"
+                "            MainActivity.flutterMethodChannel?.invokeMethod(\n"
+                "                \"on_state_changed\",\n"
+                "                mapOf(\"name\" to \"input\", \"value\" to InputService.isOpen.toString())\n"
+                "            )\n"
+                "        }\n",
+                "        Handler(Looper.getMainLooper()).post {\n"
+                "            // Root mode injects input from the helper process, so input is\n"
+                "            // available even though the accessibility service is off.\n"
+                "            // Reporting InputService.isOpen here made Dart write\n"
+                "            // enable-keyboard=N, which in turn made\n"
+                "            // Connection::peer_keyboard_enabled() drop every pointer event\n"
+                "            // on Android - a view-only session.\n"
+                "            val inputAvailable = InputService.isOpen || RootAgent.isEnabled()\n"
+                "            MainActivity.flutterMethodChannel?.invokeMethod(\n"
+                "                \"on_state_changed\",\n"
+                "                mapOf(\"name\" to \"input\", \"value\" to inputAvailable.toString())\n"
+                "            )\n"
                 "        }\n",
             ),
             # --- helper implementations appended before the final brace of the class ---

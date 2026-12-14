@@ -237,6 +237,7 @@ def main():
         KT_DIR + "/MainActivity.kt",
         "flutter/lib/models/server_model.dart",
         "flutter/lib/mobile/pages/server_page.dart",
+        "flutter/lib/mobile/pages/home_page.dart",
     ):
         if not os.path.exists(required):
             raise SystemExit("rootmode: %s missing; not a RustDesk tree?" % required)
@@ -266,6 +267,17 @@ def main():
                 '                }\n'
                 '                "root_mode_disable" -> {\n'
                 '                    Thread { result.success(RootAgent.disable()) }.start()\n'
+                '                }\n'
+                '                "move_task_to_back" -> {\n'
+                '                    // Back key must not tear the Flutter engine down while\n'
+                '                    // root mode keeps the host unattended: without this the\n'
+                '                    // session dies on back while HOME keeps it alive.\n'
+                '                    if (RootAgent.isEnabled()) {\n'
+                '                        activity.moveTaskToBack(true)\n'
+                '                        result.success(true)\n'
+                '                    } else {\n'
+                '                        result.success(false)\n'
+                '                    }\n'
                 '                }\n'
                 '                "check_permission" -> {\n',
             ),
@@ -422,11 +434,47 @@ def main():
         ],
     )
 
+    # Back key: keep the host running instead of finishing the activity.
+    apply_edits(
+        "flutter/lib/mobile/pages/home_page.dart",
+        [
+            (
+                "        onWillPop: () async {\n"
+                "          if (_selectedIndex != 0) {\n"
+                "            setState(() {\n"
+                "              _selectedIndex = 0;\n"
+                "            });\n"
+                "          } else {\n"
+                "            return true;\n"
+                "          }\n"
+                "          return false;\n"
+                "        },\n",
+                "        onWillPop: () async {\n"
+                "          if (_selectedIndex != 0) {\n"
+                "            setState(() {\n"
+                "              _selectedIndex = 0;\n"
+                "            });\n"
+                "            return false;\n"
+                "          }\n"
+                "          // Root mode keeps the host unattended. Finishing the activity\n"
+                "          // destroys the Flutter engine and drops the session, so send the\n"
+                "          // task to the back instead - the same thing HOME does. The\n"
+                "          // native side answers false when root mode is off, which keeps\n"
+                "          // the stock behaviour.\n"
+                "          if (isAndroid && await gFFI.invokeMethod(\"move_task_to_back\")) {\n"
+                "            return false;\n"
+                "          }\n"
+                "          return true;\n"
+                "        },\n",
+            ),
+        ],
+    )
+
     # Report what we ended up with, so a regression is visible in the CI log.
     print("--- verification ---")
     for path, needles in (
         (ROOT_AGENT_PATH, ["object RootAgent", "fun probe()", "appops set"]),
-        (KT_DIR + "/MainActivity.kt", ['"root_mode_enable"']),
+        (KT_DIR + "/MainActivity.kt", ['"root_mode_enable"', '"move_task_to_back"']),
         (
             "flutter/lib/models/server_model.dart",
             ["bool get rootModeOk", "toggleRootMode()", "_applyRootManagedPermissions"],
@@ -435,6 +483,7 @@ def main():
             "flutter/lib/mobile/pages/server_page.dart",
             ['translate("Root Mode")', "if (!serverModel.rootModeOk)"],
         ),
+        ("flutter/lib/mobile/pages/home_page.dart", ['"move_task_to_back"']),
     ):
         text = read_text(path)
         missing = [n for n in needles if n not in text]
