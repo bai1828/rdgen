@@ -630,7 +630,8 @@ jobs:
             wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/rootmode.py
             python rootmode.py
 
-      - name: add Root Mode native pipeline (video/audio/input via root helper)        if: env.rootMode == 'true'
+      - name: add Root Mode native pipeline (video/audio/input via root helper)
+        if: env.rootMode == 'true'
         uses: nick-fields/retry@v4
         with:
           timeout_minutes: 15
