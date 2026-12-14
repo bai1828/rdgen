@@ -1076,12 +1076,13 @@ jobs:
           ls -l ./signed-apk/
 
       - name: upload APK artifact for rdgen (pull model)
-        # The three architectures run as independent matrix legs. A leg that
-        # built its APK but then failed signing or publishing must still hand
-        # the APK over, and a leg with no APK must not be treated as an error
-        # (that would mask the real failing step). RDGEN downloads whatever
-        # exists and reports the rest as missing.
-        if: ${{ always() && env.rdgen == 'true' }}
+        # Only runs when every previous step of this leg succeeded, i.e. the APK
+        # was built, verified and promoted to the release signature. An unsigned
+        # leftover from a failed signing step must never be handed out.
+        # Independent legs are covered by `fail-fast: false`, and RDGEN pulls
+        # artifacts for any finished run, so one failing ABI no longer hides the
+        # APKs produced by the others.
+        if: ${{ env.rdgen == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           # Named per uuid AND arch: three matrix jobs run in parallel, so a
@@ -1090,7 +1091,7 @@ jobs:
           name: rdgen-apk-${{ env.uuid }}-${{ matrix.job.arch }}
           path: ./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
           retention-days: 1
-          if-no-files-found: ignore
+          if-no-files-found: error
           compression-level: 0
 
       - name: send file to api server
