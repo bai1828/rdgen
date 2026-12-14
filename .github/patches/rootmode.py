@@ -241,7 +241,29 @@ def main():
                 "    if (!isAndroid) return;\n"
                 "    final enabled = await parent.target?.invokeMethod(\"root_mode_status\");\n"
                 "    _rootModeOk = enabled == true;\n"
+                "    if (_rootModeOk) {\n"
+                "      await _applyRootManagedPermissions();\n"
+                "    }\n"
                 "    notifyListeners();\n"
+                "  }\n"
+                "\n"
+                "  /// Root mode captures the screen, records audio and injects input in\n"
+                "  /// the helper process, so the three per-permission switches are no\n"
+                "  /// longer meaningful: force them on for a fully unattended host.\n"
+                "  _applyRootManagedPermissions() async {\n"
+                "    await bind.mainSetOption(\n"
+                "        key: kOptionEnableAudio, value: defaultOptionYes);\n"
+                "    await bind.mainSetOption(\n"
+                "        key: kOptionEnableFileTransfer, value: defaultOptionYes);\n"
+                "    await bind.mainSetOption(\n"
+                "        key: kOptionEnableClipboard, value: defaultOptionYes);\n"
+                "    await bind.mainSetOption(\n"
+                "        key: kOptionEnableKeyboard, value: defaultOptionYes);\n"
+                "    _mediaOk = true;\n"
+                "    _inputOk = true;\n"
+                "    _audioOk = true;\n"
+                "    _fileOk = true;\n"
+                "    _clipboardOk = true;\n"
                 "  }\n"
                 "\n"
                 "  toggleRootMode() async {\n"
@@ -249,11 +271,18 @@ def main():
                 "    if (_rootModeOk) {\n"
                 "      await parent.target?.invokeMethod(\"root_mode_disable\");\n"
                 "      _rootModeOk = false;\n"
+                "      await checkAndroidPermission();\n"
                 "    } else {\n"
                 "      final ok = await parent.target?.invokeMethod(\"root_mode_enable\");\n"
                 "      _rootModeOk = ok == true;\n"
                 "      if (!_rootModeOk) {\n"
                 "        showToast('${translate(\"Failed\")}: su');\n"
+                "      } else {\n"
+                "        await _applyRootManagedPermissions();\n"
+                "        // Unattended: bring the host up now instead of waiting for a tap.\n"
+                "        if (!_isStart) {\n"
+                "          await startService();\n"
+                "        }\n"
                 "      }\n"
                 "    }\n"
                 "    notifyListeners();\n"
@@ -269,8 +298,8 @@ def main():
         [
             (
                 "    gFFI.serverModel.checkAndroidPermission();\n",
-                "    gFFI.serverModel.checkAndroidPermission();\n"
-                "    gFFI.serverModel.loadRootMode();\n",
+                "    gFFI.serverModel.checkAndroidPermission()\n"
+                "        .then((_) => gFFI.serverModel.loadRootMode());\n",
             ),
             (
                 '          PermissionRow(\n'
@@ -279,8 +308,53 @@ def main():
                 '            PermissionRow(translate("Root Mode"), serverModel.rootModeOk,\n'
                 '                serverModel.toggleRootMode,\n'
                 '                enabled: !permissionChangeLocked),\n'
+                '          // Root mode drives screen, audio and input through the helper\n'
+                '          // process, so those switches are not user serviceable.\n'
+                '          if (serverModel.rootModeOk)\n'
+                '            ListTile(\n'
+                '              dense: true,\n'
+                '              contentPadding:\n'
+                '                  const EdgeInsetsDirectional.only(start: _folderOptionIndent),\n'
+                '              leading: const Icon(Icons.verified_user, color: Colors.green),\n'
+                '              title: Text(translate("Screen, audio and input are managed by root")),\n'
+                '            ),\n'
                 '          PermissionRow(\n'
                 '            translate("Enable clipboard"),\n',
+            ),
+            (
+                "          if (!hideStopService || !serverModel.mediaOk)\n"
+                "            PermissionRow(\n"
+                '                translate("Screen Capture"),\n',
+                "          if (!serverModel.rootModeOk &&\n"
+                "              (!hideStopService || !serverModel.mediaOk))\n"
+                "            PermissionRow(\n"
+                '                translate("Screen Capture"),\n',
+            ),
+            (
+                "          PermissionRow(\n"
+                '            translate("Input Control"),\n'
+                "            serverModel.inputOk,\n"
+                "            serverModel.toggleInput,\n"
+                "          ),\n",
+                "          if (!serverModel.rootModeOk)\n"
+                "            PermissionRow(\n"
+                '              translate("Input Control"),\n'
+                "              serverModel.inputOk,\n"
+                "              serverModel.toggleInput,\n"
+                "            ),\n",
+            ),
+            (
+                "          hasAudioPermission\n"
+                '              ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,\n'
+                "                  serverModel.toggleAudio,\n"
+                "                  enabled: !permissionChangeLocked)\n"
+                "              : Row(children: [\n",
+                "          if (!serverModel.rootModeOk)\n"
+                "            hasAudioPermission\n"
+                '                ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,\n'
+                "                    serverModel.toggleAudio,\n"
+                "                    enabled: !permissionChangeLocked)\n"
+                "                : Row(children: [\n",
             ),
         ],
     )
@@ -290,8 +364,14 @@ def main():
     for path, needles in (
         (ROOT_AGENT_PATH, ["object RootAgent", "fun probe()", "appops set"]),
         (KT_DIR + "/MainActivity.kt", ['"root_mode_enable"']),
-        ("flutter/lib/models/server_model.dart", ["bool get rootModeOk", "toggleRootMode()"]),
-        ("flutter/lib/mobile/pages/server_page.dart", ['translate("Root Mode")']),
+        (
+            "flutter/lib/models/server_model.dart",
+            ["bool get rootModeOk", "toggleRootMode()", "_applyRootManagedPermissions"],
+        ),
+        (
+            "flutter/lib/mobile/pages/server_page.dart",
+            ['translate("Root Mode")', "if (!serverModel.rootModeOk)"],
+        ),
     ):
         text = read_text(path)
         missing = [n for n in needles if n not in text]

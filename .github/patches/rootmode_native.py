@@ -201,14 +201,24 @@ def patch_main_service():
                 "        if (RootBridge.isActive) {\n"
                 "            return true\n"
                 "        }\n"
-                "        val dex = RootBridge.ensureDexExtracted() ?: return false\n"
-                "        val ok = RootBridge.start(dex, SCREEN_INFO.width, SCREEN_INFO.height,\n"
-                "            SCREEN_INFO.dpi)\n"
+                "        // The su launch and the socket handshake must never run on the\n"
+                "        // caller's thread (that is what froze the UI for seconds), so the\n"
+                "        // helper warms up in the background and this only waits, bounded.\n"
+                "        RootBridge.prewarm()\n"
+                "        val ok = RootBridge.awaitActive(ROOT_SESSION_WAIT_MS)\n"
                 "        Log.d(logTag, \"root session started: \" + ok)\n"
                 "        return ok\n"
                 "    }\n"
                 "\n"
                 "    fun checkMediaPermission(): Boolean {\n",
+            ),
+            # --- bounded wait, declared next to the class so the constant is visible ---
+            (
+                "    private var _isStart = false // screen capture start status\n",
+                "    private var _isStart = false // screen capture start status\n"
+                "        // Long enough for a warm app_process handshake, short enough that\n"
+                "        // a failing helper cannot stall the remote session.\n"
+                "        private val ROOT_SESSION_WAIT_MS = 3000L\n",
             ),
         ],
     )
@@ -240,9 +250,16 @@ def patch_main_activity():
                 "                        return@setMethodCallHandler\n"
                 "                    }\n"
                 "                    // Root mode: the helper owns the capture sources, so the\n"
-                "                    // MediaProjection consent dialog is never shown.\n"
-                "                    if (RootAgent.isEnabled() && RootBridge.startForCurrentDisplay()) {\n"
-                "                        Log.i(logTag, \"root mode capture started without MediaProjection\")\n"
+                "                    // MediaProjection consent dialog is skipped. Starting it\n"
+                "                    // does su plus socket I/O, so it runs off the UI thread and\n"
+                "                    // only falls back to the normal prompt when it fails.\n"
+                "                    if (RootAgent.isEnabled()) {\n"
+                "                        Thread {\n"
+                "                            if (!RootBridge.startForCurrentDisplay()) {\n"
+                "                                Log.w(logTag, \"root helper unavailable, falling back to MediaProjection\")\n"
+                "                                activity.runOnUiThread { requestMediaProjection() }\n"
+                "                            }\n"
+                "                        }.start()\n"
                 "                        result.success(false)\n"
                 "                        return@setMethodCallHandler\n"
                 "                    }\n"
@@ -257,8 +274,11 @@ def patch_main_activity():
 def verify():
     checks = [
         (os.path.join(KT_DIR, "RootBridge.kt"), ["object RootBridge", "fun start(", "forwardKeyEvent",
-                                                "startForCurrentDisplay"]),
-        (os.path.join(KT_DIR, "MainService.kt"), ["RootBridge.isActive", "startRootSession", "RootBridge.stop()"]),
+                                                "startForCurrentDisplay", "fun prewarm(",
+                                                "fun awaitActive("]),
+        (os.path.join(KT_DIR, "MainService.kt"), ["RootBridge.isActive", "startRootSession",
+                                                  "RootBridge.stop()", "RootBridge.awaitActive",
+                                                  "RootBridge.prewarm()"]),
         (os.path.join(KT_DIR, "MainActivity.kt"), ["RootBridge.startForCurrentDisplay()"]),
         (os.path.join(KT_DIR, "RootAgent.kt"), ["fun context(): Context?"]),
         (os.path.join(ASSET_DIR, "classes.dex"), []),

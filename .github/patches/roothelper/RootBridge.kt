@@ -13,6 +13,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -37,6 +40,9 @@ object RootBridge {
     private const val CONNECT_TIMEOUT_MS = 4000
     private const val HANDSHAKE_TIMEOUT_MS = 4000
 
+    /** app_process needs a moment to boot the JVM before the port opens. */
+    private const val CONNECT_DEADLINE_MS = 8000L
+
     // Byte frame/command tags. Plain vals, not const: `.code.toByte()` is not a
     // compile-time constant expression.
     private val MSG_VIDEO = 'V'.code.toByte()
@@ -58,6 +64,20 @@ object RootBridge {
     private var token: String? = null
     private var port: Int = 0
 
+    /**
+     * Every socket write goes through this single worker so no network call can
+     * ever run on the UI thread (Android throws NetworkOnMainThreadException).
+     */
+    private val writers = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rd-root-writer").apply { isDaemon = true }
+    }
+
+    /** Released when a start attempt finishes, so callers can bounded-wait. */
+    @Volatile private var readyLatch = CountDownLatch(0)
+
+    /** Guards against piling up prewarm attempts. */
+    private val warming = AtomicBoolean(false)
+
     /** True when a daemon session is established and streaming. */
     @Volatile var isActive: Boolean = false
         private set
@@ -71,6 +91,7 @@ object RootBridge {
      * @param height  capture height in pixels
      * @param dpi     capture density
      */
+    @Synchronized
     fun start(dexPath: String, width: Int, height: Int, dpi: Int): Boolean {
         if (isActive) {
             Log.d(TAG, "already active")
@@ -85,15 +106,21 @@ object RootBridge {
         token = localToken
         port = localPort
 
+        val latch = CountDownLatch(1)
+        readyLatch = latch
+
         val cmd = "CLASSPATH=$dexPath app_process /system/bin " +
                 "com.carriez.roothelper.RootHelperDaemon " +
                 "--serve $localPort $localToken $width $height $dpi"
         Log.i(TAG, "launching daemon: $cmd")
 
-        return try {
+        try {
             process = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
+            // Marked running before the handshake so connect()'s abort guard
+            // only trips when stop() was called.
+            running.set(true)
             // Drain the helper's stdout so its pipe never fills up.
             thread(isDaemon = true, name = "rd-root-daemon-out") {
                 try {
@@ -103,21 +130,42 @@ object RootBridge {
                 } catch (ignored: Exception) {
                 }
             }
-            if (!connect()) {
-                Log.e(TAG, "connect failed")
-                stop()
-                false
-            } else {
-                running.set(true)
-                isActive = true
-                readerThread = thread(isDaemon = true, name = "rd-root-reader") { pump() }
-                Log.i(TAG, "daemon session active on port $localPort")
-                true
-            }
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
+            latch.countDown()
             stop()
-            false
+            return false
+        }
+
+        if (!connect()) {
+            Log.e(TAG, "connect failed")
+            latch.countDown()
+            stop()
+            return false
+        }
+
+        isActive = true
+        readerThread = thread(isDaemon = true, name = "rd-root-reader") { pump() }
+        latch.countDown()
+        Log.i(TAG, "daemon session active on port $localPort")
+        return true
+    }
+
+    /**
+     * Waits (bounded) for a start that is running on another thread.
+     *
+     * MainService asks for this from the UI thread, where kicking off `su` and
+     * a socket connect would freeze the app, so the session is warmed up in the
+     * background and the caller only ever waits here.
+     */
+    fun awaitActive(timeoutMs: Long): Boolean {
+        if (isActive) {
+            return true
+        }
+        return try {
+            readyLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && isActive
+        } catch (ignored: InterruptedException) {
+            isActive
         }
     }
 
@@ -125,24 +173,30 @@ object RootBridge {
         Log.i(TAG, "stopping")
         isActive = false
         running.set(false)
+        readyLatch.countDown()
+        val oldSocket = socket
+        val oldOut = out
+        socket = null
+        out = null
+        // Handshake and close on the writer worker: calling these from the UI
+        // thread would throw NetworkOnMainThreadException.
         try {
-            out?.let {
-                synchronized(it) {
-                    it.writeByte(CMD_QUIT.toInt())
-                    it.writeInt(0)
-                    it.flush()
+            writers.execute {
+                try {
+                    oldOut?.writeByte(CMD_QUIT.toInt())
+                    oldOut?.writeInt(0)
+                    oldOut?.flush()
+                } catch (ignored: Exception) {
+                }
+                try {
+                    oldSocket?.close()
+                } catch (ignored: Exception) {
                 }
             }
         } catch (ignored: Exception) {
         }
         try {
-            socket?.close()
-        } catch (ignored: Exception) {
-        }
-        socket = null
-        out = null
-        try {
-            readerThread?.join(1000)
+            readerThread?.join(600)
         } catch (ignored: Exception) {
         }
         readerThread = null
@@ -249,31 +303,80 @@ object RootBridge {
             return false
         }
         val dex = ensureDexExtracted() ?: return false
-        val (w, h, dpi) = screenSize()
+        val (w, h, dpi) = captureSize()
         return start(dex, w, h, dpi)
     }
 
-    private fun sendCommand(type: Byte, payload: ByteArray) {
-        val o = out ?: return
-        try {
-            synchronized(o) {
-                o.writeByte(type.toInt())
-                o.writeInt(payload.size)
-                o.write(payload)
-                o.flush()
+    /**
+     * The daemon has to mirror exactly what Rust configured, otherwise the
+     * frames handed to FFI.onVideoFrameUpdate do not match the encoder. So use
+     * the same SCREEN_INFO the stock pipeline uses, and only fall back to the
+     * window manager before Rust has published it.
+     */
+    private fun captureSize(): Triple<Int, Int, Int> {
+        val info = SCREEN_INFO
+        if (info.width > 1 && info.height > 1) {
+            return Triple(info.width, info.height, info.dpi)
+        }
+        return screenSize()
+    }
+
+    /**
+     * Warms the session up on a background thread.
+     *
+     * Call this as soon as the service is about to start so that by the time
+     * MainService asks for capture the daemon is already streaming and nothing
+     * has to wait on `su`.
+     */
+    fun prewarm() {
+        if (isActive || !RootAgent.isEnabled()) {
+            return
+        }
+        if (!warming.compareAndSet(false, true)) {
+            return
+        }
+        thread(isDaemon = true, name = "rd-root-prewarm") {
+            try {
+                Log.i(TAG, "prewarm result: " + startForCurrentDisplay())
+            } finally {
+                warming.set(false)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "sendCommand failed: $e")
-            isActive = false
-            running.set(false)
+        }
+    }
+
+    private fun sendCommand(type: Byte, payload: ByteArray) {
+        if (!isActive) {
+            return
+        }
+        // Pointer/key callbacks arrive on arbitrary threads; the write is queued
+        // so it can never run on the UI thread.
+        try {
+            writers.execute {
+                val o = out ?: return@execute
+                try {
+                    o.writeByte(type.toInt())
+                    o.writeInt(payload.size)
+                    o.write(payload)
+                    o.flush()
+                } catch (e: Exception) {
+                    Log.w(TAG, "sendCommand failed: $e")
+                    isActive = false
+                    running.set(false)
+                }
+            }
+        } catch (ignored: Exception) {
         }
     }
 
     // ------------------------------------------------------------- plumbing --
 
     private fun connect(): Boolean {
-        val deadline = System.currentTimeMillis() + 10000
+        val deadline = System.currentTimeMillis() + CONNECT_DEADLINE_MS
         while (System.currentTimeMillis() < deadline) {
+            if (!running.get()) {
+                Log.w(TAG, "connect aborted, session no longer running")
+                return false
+            }
             try {
                 val s = Socket()
                 s.tcpNoDelay = true
@@ -410,16 +513,32 @@ object RootBridge {
             return null
         }
         val dest = File(dir, "classes.dex")
-        try {
+        val marker = File(dir, "stamp")
+        val stamp = try {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime.toString()
+        } catch (e: Exception) {
+            ""
+        }
+        // Unpacking on every service start costs a copy plus a fsync; the stamp
+        // keeps it to once per installed build.
+        if (dest.exists() && dest.length() > 0L && stamp.isNotEmpty() &&
+            marker.exists() && marker.readText().trim() == stamp
+        ) {
+            return dest.absolutePath
+        }
+        return try {
             ctx.assets.open("roothelper/classes.dex").use { input ->
                 dest.outputStream().use { output -> input.copyTo(output) }
             }
             dest.setReadable(true, false)
+            if (stamp.isNotEmpty()) {
+                marker.writeText(stamp)
+            }
             Log.i(TAG, "dex extracted: ${dest.absolutePath} ${dest.length()} bytes")
-            return dest.absolutePath
+            dest.absolutePath
         } catch (e: Exception) {
             Log.e(TAG, "dex extraction failed", e)
-            return null
+            null
         }
     }
 }
