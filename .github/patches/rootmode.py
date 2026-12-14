@@ -107,19 +107,9 @@ object RootAgent {
         }
         // Pre-approve screen capture so the consent dialog auto-passes.
         runSu("appops set " + packageName + " PROJECT_MEDIA allow")
-        // Enable the accessibility service without a manual toggle.
-        val serviceName = packageName + "/com.carriez.flutter_hbb.InputService"
-        val (readOk, current) = runSu("settings get secure enabled_accessibility_services")
-        if (readOk) {
-            val existing = current.trim()
-            val list = when {
-                existing.isEmpty() || existing == "null" -> serviceName
-                existing.split(":").contains(serviceName) -> existing
-                else -> existing + ":" + serviceName
-            }
-            runSu("settings put --user 0 secure enabled_accessibility_services '" + list + "'")
-        }
-        runSu("settings put --user 0 secure accessibility_enabled 1")
+        // Accessibility is deliberately left untouched: root mode injects input
+        // from the helper process, so enabling the service here would only
+        // fight the user's own choice to keep accessibility off.
         setEnabled(true)
         Log.d(LOG_TAG, "root mode enabled")
         return true
