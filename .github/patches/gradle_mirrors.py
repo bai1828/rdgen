@@ -20,6 +20,7 @@ Idempotent: every inserted line carries the marker comment.
 
 import io
 import os
+import shutil
 
 MARKER = "rdgen-mirror"
 MIRRORS = (
@@ -27,6 +28,12 @@ MIRRORS = (
     "https://maven.aliyun.com/repository/public",
     "https://maven.aliyun.com/repository/gradle-plugin",
 )
+
+# Groovy DSL and Kotlin DSL spell this differently. In a .kts script the
+# lambda receiver is a MavenArtifactRepository, which has no uri() helper; the
+# RepositoryHandler.maven(String) overload exists exactly for this.
+GROOVY_LINE = 'maven { url "%s" } // %s'
+KTS_LINE = 'maven("%s") // %s'
 
 
 def read(path):
@@ -43,12 +50,14 @@ def patch(path):
     """Insert the mirror block after every `repositories {` line in the file."""
     if not os.path.isfile(path):
         print("  skip (missing) %s" % path)
-        return 0
+        return 0, False
+    template = KTS_LINE if path.endswith(".kts") else GROOVY_LINE
     raw = read(path)
     crlf = "\r\n" in raw
     lines = raw.replace("\r\n", "\n").split("\n")
     out = []
     added = 0
+    saw_block = False
     for index, line in enumerate(lines):
         out.append(line)
         stripped = line.strip()
@@ -60,19 +69,20 @@ def patch(path):
                 print("  WARNING single-line form left alone in %s: %s"
                       % (path, stripped))
             continue
+        saw_block = True
         following = "\n".join(lines[index + 1:index + 4])
         if MARKER in following:
             continue
         indent = line[:len(line) - len(line.lstrip())] + "    "
         for mirror in MIRRORS:
-            out.append('%smaven { url "%s" } // %s' % (indent, mirror, MARKER))
+            out.append(indent + template % (mirror, MARKER))
         added += len(MIRRORS)
     if added:
         write(path, "\n".join(out), crlf)
         print("  patched %s (%d entries, crlf=%s)" % (path, added, crlf))
     else:
         print("  unchanged %s" % path)
-    return added
+    return added, saw_block
 
 
 def flutter_sdk():
@@ -81,7 +91,14 @@ def flutter_sdk():
         for line in read(props).lstrip("\ufeff").splitlines():
             if line.strip().startswith("flutter.sdk="):
                 return line.split("=", 1)[1].strip()
-    return os.environ.get("FLUTTER_ROOT", "")
+    env = os.environ.get("FLUTTER_ROOT", "").strip()
+    if env:
+        return env
+    # Last resort: the `flutter` on PATH is <sdk>/bin/flutter.
+    exe = shutil.which("flutter")
+    if exe:
+        return os.path.dirname(os.path.dirname(os.path.realpath(exe)))
+    return ""
 
 
 def main():
@@ -92,21 +109,30 @@ def main():
         os.path.join("flutter", "android", "app", "build.gradle"),
     ]
     # The included build that failed with 429 lives in the Flutter SDK, not in
-    # this workspace.
+    # this workspace. Since Flutter 3.24 it is Kotlin DSL and declares its
+    # repositories in settings.gradle.kts (dependencyResolutionManagement), not
+    # in build.gradle - which is why patching build.gradle.gradle alone did
+    # nothing and the 429 came back.
     sdk = flutter_sdk()
     if sdk:
         print("flutter sdk: %s" % sdk)
-        targets += [
-            os.path.join(sdk, "packages", "flutter_tools", "gradle", "build.gradle"),
-            os.path.join(sdk, "packages", "flutter_tools", "gradle", "settings.gradle"),
-        ]
+        gradle_dir = os.path.join(sdk, "packages", "flutter_tools", "gradle")
+        for name in ("settings.gradle.kts", "settings.gradle",
+                     "build.gradle.kts", "build.gradle"):
+            targets.append(os.path.join(gradle_dir, name))
     else:
-        print("WARNING flutter sdk not found, flutter_tools/gradle left unpatched")
+        print("::warning::flutter sdk not found, flutter_tools/gradle left "
+              "unpatched and Maven Central may answer 429")
 
     total = 0
+    saw_any = False
     for target in targets:
-        total += patch(target)
+        added, saw = patch(target)
+        total += added
+        saw_any = saw_any or saw
     print("gradle_mirrors: %d mirror entries inserted" % total)
+    if not saw_any:
+        raise SystemExit("gradle_mirrors: no repositories block found anywhere")
 
 
 if __name__ == "__main__":
