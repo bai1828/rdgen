@@ -340,6 +340,14 @@ def main():
                 "      _rootModeOk = false;\n"
                 "      await checkAndroidPermission();\n"
                 "    } else {\n"
+                "      // Root mode starts an unattended host, which needs the\n"
+                "      // \"display over other apps\" permission. Ask for it first and\n"
+                "      // refuse to switch root mode on when it is not granted, so the\n"
+                "      // client can never end up in root mode without a running host.\n"
+                "      if (!await _ensureOverlayPermission()) {\n"
+                "        showToast('${translate(\"Failed\")}: Display over other apps');\n"
+                "        return;\n"
+                "      }\n"
                 "      // invokeMethod is typed Future<bool> in the FFI interface, so a\n"
                 "      // Map result has to go through the generic variant.\n"
                 "      final res = await parent.target\n"
@@ -363,7 +371,31 @@ def main():
                 "    notifyListeners();\n"
                 "  }\n"
                 "\n"
+                "  /// SYSTEM_ALERT_WINDOW: checked, and requested when missing. Root\n"
+                "  /// mode needs it for the floating window and must not start without.\n"
+                "  Future<bool> _ensureOverlayPermission() async {\n"
+                "    if (await AndroidPermissionManager.check(kSystemAlertWindow)) {\n"
+                "      return true;\n"
+                "    }\n"
+                "    final granted =\n"
+                "        await AndroidPermissionManager.request(kSystemAlertWindow);\n"
+                "    debugPrint(\"root mode: overlay permission granted=$granted\");\n"
+                "    return granted;\n"
+                "  }\n"
+                "\n"
                 "  toggleAudio() async {\n",
+            ),
+            (
+                "  Future<void> startService() async {\n"
+                "    _isStart = true;\n",
+                "  Future<void> startService() async {\n"
+                "    // Root mode must not come up without the overlay permission, no\n"
+                "    // matter which path started the service.\n"
+                "    if (_rootModeOk && !await _ensureOverlayPermission()) {\n"
+                "      showToast('${translate(\"Failed\")}: Display over other apps');\n"
+                "      return;\n"
+                "    }\n"
+                "    _isStart = true;\n",
             ),
         ],
     )
@@ -477,7 +509,8 @@ def main():
         (KT_DIR + "/MainActivity.kt", ['"root_mode_enable"', '"move_task_to_back"']),
         (
             "flutter/lib/models/server_model.dart",
-            ["bool get rootModeOk", "toggleRootMode()", "_applyRootManagedPermissions"],
+            ["bool get rootModeOk", "toggleRootMode()", "_applyRootManagedPermissions",
+             "_ensureOverlayPermission", "kSystemAlertWindow"],
         ),
         (
             "flutter/lib/mobile/pages/server_page.dart",
