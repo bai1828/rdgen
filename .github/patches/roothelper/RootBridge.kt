@@ -1,7 +1,6 @@
 package com.carriez.flutter_hbb
 
 import android.content.Context
-import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
@@ -37,13 +36,9 @@ import kotlin.concurrent.thread
  */
 object RootBridge {
     private const val TAG = "LOG_ROOT_BRIDGE"
-    private const val PROTOCOL_VERSION = 2
+    private const val PROTOCOL_VERSION = 1
     private const val CONNECT_TIMEOUT_MS = 4000
     private const val HANDSHAKE_TIMEOUT_MS = 4000
-
-    /** Every video/audio payload starts with the daemon's capture timestamp. */
-    private const val TS_BYTES = 8
-    private const val LAG_LOG_INTERVAL_MS = 3000L
 
     /** app_process needs a moment to boot the JVM before the port opens. */
     private const val CONNECT_DEADLINE_MS = 8000L
@@ -162,9 +157,6 @@ object RootBridge {
         }
 
         isActive = true
-        videoLag.reset()
-        audioLag.reset()
-        lagWindowStart = 0L
         readerThread = thread(isDaemon = true, name = "rd-root-reader") { pump() }
         finishStart(true)
         Log.i(TAG, "daemon session active on port $localPort")
@@ -487,60 +479,18 @@ object RootBridge {
     private var audioDirect: ByteBuffer? = null
 
     /**
-     * Transport-delay probe. The daemon stamps each frame with
-     * SystemClock.elapsedRealtime() when the frame/chunk becomes available; the
-     * app subtracts its own reading of the same clock on arrival. `readMs` is
-     * the time spent blocked inside readFully, which exposes head-of-line
-     * blocking behind a multi-megabyte video frame.
-     *
-     * Logged every 3 s as "lag video n=.. avg=.. max=.. readAvg=.. | audio ...".
-     * The difference between the audio and video averages is how much extra
-     * delay the audio path carries in the daemon -> app direction.
+     * Reused read buffers. The pump used to allocate a fresh array per frame,
+     * which on a 1.4 MB half-scaled frame at 20+ fps is tens of MB/s of garbage
+     * - GC pauses large enough to stall the reader and push audio around.
      */
-    private class LagStat {
-        private var frames = 0
-        private var totalLag = 0L
-        private var maxLag = 0L
-        private var totalRead = 0L
+    private var videoReadBuf: ByteArray? = null
+    private var audioReadBuf: ByteArray? = null
 
-        fun add(lagMs: Long, readMs: Long) {
-            frames++
-            totalLag += lagMs
-            if (lagMs > maxLag) {
-                maxLag = lagMs
-            }
-            totalRead += readMs
+    private fun bufferFor(cached: ByteArray?, size: Int): ByteArray {
+        if (cached != null && cached.size == size) {
+            return cached
         }
-
-        fun summary(): String {
-            val n = if (frames > 0) frames else 1
-            return "n=$frames avg=${totalLag / n}ms max=${maxLag}ms readAvg=${totalRead / n}ms"
-        }
-
-        fun reset() {
-            frames = 0
-            totalLag = 0L
-            maxLag = 0L
-            totalRead = 0L
-        }
-    }
-
-    private val videoLag = LagStat()
-    private val audioLag = LagStat()
-    private var lagWindowStart = 0L
-
-    private fun maybeLogLag(now: Long) {
-        if (lagWindowStart == 0L) {
-            lagWindowStart = now
-            return
-        }
-        if (now - lagWindowStart < LAG_LOG_INTERVAL_MS) {
-            return
-        }
-        lagWindowStart = now
-        Log.i(TAG, "lag video ${videoLag.summary()} | audio ${audioLag.summary()}")
-        videoLag.reset()
-        audioLag.reset()
+        return ByteArray(size)
     }
 
     /**
@@ -548,17 +498,17 @@ object RootBridge {
      * buffer from ByteBuffer.wrap() is rejected and no frame would ever reach
      * Rust. Copy into a reused direct buffer instead.
      */
-    private fun toDirect(cached: ByteBuffer?, src: ByteArray): ByteBuffer {
+    private fun toDirect(cached: ByteBuffer?, src: ByteArray, len: Int): ByteBuffer {
         // Capacity must match exactly: the JNI side reads the frame length from
         // get_direct_buffer_capacity(), not from limit().
         var d = cached
-        if (d == null || d.capacity() != src.size) {
-            d = ByteBuffer.allocateDirect(src.size)
+        if (d == null || d.capacity() != len) {
+            d = ByteBuffer.allocateDirect(len)
         }
         d.clear()
-        d.put(src)
+        d.put(src, 0, len)
         d.position(0)
-        d.limit(src.size)
+        d.limit(len)
         return d
     }
 
@@ -575,38 +525,20 @@ object RootBridge {
                 }
                 when (type) {
                     MSG_VIDEO -> {
-                        val readStart = SystemClock.elapsedRealtime()
-                        val captureAt = input.readLong()
-                        val body = len - TS_BYTES
-                        if (body <= 0) {
-                            Log.e(TAG, "bad video payload $body")
-                            break
-                        }
-                        val buf = ByteArray(body)
-                        input.readFully(buf)
-                        val readEnd = SystemClock.elapsedRealtime()
-                        videoLag.add(readEnd - captureAt, readEnd - readStart)
-                        val vd = toDirect(videoDirect, buf)
+                        val buf = bufferFor(videoReadBuf, len)
+                        videoReadBuf = buf
+                        input.readFully(buf, 0, len)
+                        val vd = toDirect(videoDirect, buf, len)
                         videoDirect = vd
                         FFI.onVideoFrameUpdate(vd)
-                        maybeLogLag(readEnd)
                     }
                     MSG_AUDIO -> {
-                        val readStart = SystemClock.elapsedRealtime()
-                        val captureAt = input.readLong()
-                        val body = len - TS_BYTES
-                        if (body <= 0) {
-                            Log.e(TAG, "bad audio payload $body")
-                            break
-                        }
-                        val buf = ByteArray(body)
-                        input.readFully(buf)
-                        val readEnd = SystemClock.elapsedRealtime()
-                        audioLag.add(readEnd - captureAt, readEnd - readStart)
-                        val ad = toDirect(audioDirect, buf)
+                        val buf = bufferFor(audioReadBuf, len)
+                        audioReadBuf = buf
+                        input.readFully(buf, 0, len)
+                        val ad = toDirect(audioDirect, buf, len)
                         audioDirect = ad
                         FFI.onAudioFrameUpdate(ad)
-                        maybeLogLag(readEnd)
                     }
                     MSG_ERROR -> {
                         val buf = ByteArray(len)

@@ -18,13 +18,6 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 
-// Diagnostics only: AudioRecord.getTimestamp reports, per audio frame, the
-// System.nanoTime() at which that frame reached the capture pipeline. Comparing
-// it with the clock right after read() returns gives the real capture latency
-// (AudioFlinger REMOTE_SUBMIX + HAL buffering) that no timestamp we take after
-// read() can see.
-import android.media.AudioTimestamp;
-
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -72,9 +65,7 @@ public final class RootHelperDaemon {
     static final byte CMD_KEY = 'K';
     static final byte CMD_QUIT = 'Q';
 
-    private static final int PROTOCOL_VERSION = 2;
-    /** Every video/audio payload starts with the daemon's capture timestamp. */
-    private static final int TS_BYTES = 8;
+    private static final int PROTOCOL_VERSION = 1;
     private static final int AUDIO_RATE = 48000;
     private static final int AUDIO_CHANNELS = 2;
     /** RustDesk's Android audio encoder consumes exact 960-sample batches. */
@@ -340,7 +331,6 @@ public final class RootHelperDaemon {
     private void pumpVideo(DataOutputStream output) {
         byte[] packed = new byte[width * height * 4];
         long lastLog = 0;
-        int lastSent = 0;
         int sent = 0;
         while (subscribed && running.get()) {
             Image image = null;
@@ -349,8 +339,6 @@ public final class RootHelperDaemon {
                 if (image == null) {
                     continue;
                 }
-                // Diagnostics: measure from the moment the frame is available.
-                long captureAt = SystemClock.elapsedRealtime();
                 Image.Plane plane = image.getPlanes()[0];
                 ByteBuffer src = plane.getBuffer();
                 int rowStride = plane.getRowStride();
@@ -373,22 +361,15 @@ public final class RootHelperDaemon {
                 }
                 synchronized (output) {
                     output.writeByte(MSG_VIDEO);
-                    output.writeInt(packed.length + TS_BYTES);
-                    output.writeLong(captureAt);
+                    output.writeInt(packed.length);
                     output.write(packed);
                     output.flush();
                 }
                 sent++;
                 long now = SystemClock.elapsedRealtime();
-                if (lastLog == 0) {
+                if (now - lastLog > 5000) {
+                    Log.i(TAG, "video frames sent=" + sent);
                     lastLog = now;
-                    lastSent = sent;
-                } else if (now - lastLog > 5000) {
-                    Log.i(TAG, "video frames sent=" + sent
-                            + " interval=" + ((now - lastLog) / Math.max(1, sent - lastSent))
-                            + "ms bytes=" + packed.length);
-                    lastLog = now;
-                    lastSent = sent;
                 }
             } catch (IOException io) {
                 Log.w(TAG, "video write failed: " + io);
@@ -418,13 +399,16 @@ public final class RootHelperDaemon {
                     if (minBuf <= 0) {
                         throw new IllegalStateException("getMinBufferSize=" + minBuf);
                     }
-                    // Read whole 960-sample batches so Rust's Android encoder
-                    // never drops a frame for a non-multiple size.
-                    int readBytes = Math.max(AUDIO_BATCH_BYTES,
-                            minBuf / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES);
-                    if (readBytes <= 0) {
-                        readBytes = AUDIO_BATCH_BYTES;
-                    }
+                    // Latency tuning: read in 20 ms slices (2 x 960 samples) and
+                    // keep the AudioRecord buffer just large enough to absorb
+                    // scheduling jitter. The previous configuration read a
+                    // multiple of minBuf (40 ms on this device) and sized the
+                    // buffer at twice that (80 ms), so every chunk sat on ~80 ms
+                    // of already-recorded audio before it was even read. Rust's
+                    // encoder still gets whole 960-sample batches; it just gets
+                    // them twice as often.
+                    int readBytes = AUDIO_BATCH_BYTES * 2;
+                    int recordBufferBytes = Math.max(minBuf, readBytes * 2);
                     rec = new AudioRecord.Builder()
                             .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                             .setAudioFormat(new AudioFormat.Builder()
@@ -432,14 +416,15 @@ public final class RootHelperDaemon {
                                     .setSampleRate(AUDIO_RATE)
                                     .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                                     .build())
-                            .setBufferSizeInBytes(readBytes * 2)
+                            .setBufferSizeInBytes(recordBufferBytes)
                             .build();
                     if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
                         throw new IllegalStateException("state=" + rec.getState());
                     }
                     audioRecord = rec;
                     rec.startRecording();
-                    Log.i(TAG, "audio started, readBytes=" + readBytes);
+                    Log.i(TAG, "audio started, readBytes=" + readBytes
+                            + " bufferBytes=" + recordBufferBytes);
 
                     // ENCODING_PCM_FLOAT must be read through the ByteBuffer
                     // overload: the byte[] one returns ERROR_INVALID_OPERATION
@@ -448,20 +433,8 @@ public final class RootHelperDaemon {
                     ByteBuffer direct = ByteBuffer.allocateDirect(readBytes);
                     byte[] raw = new byte[readBytes];
                     long lastLog = 0;
-                    int lastChunks = 0;
                     int chunks = 0;
                     int readErrors = 0;
-                    // Diagnostics: capture latency of the AudioRecord pipeline.
-                    // The value reported for one frame is the wall clock
-                    // (nanoTime) at which that frame entered the capture path;
-                    // the time right after read() returns is the wall clock at
-                    // which we got it. Their difference is the AudioFlinger
-                    // REMOTE_SUBMIX + HAL buffering delay, which is *before*
-                    // the captureAt timestamp we already send to the app.
-                    AudioTimestamp ts = new AudioTimestamp();
-                    long capLatencySumNs = 0;
-                    long capLatencyMaxNs = 0;
-                    long capLatencyCount = 0;
                     while (subscribed && running.get()) {
                         direct.clear();
                         int n = rec.read(direct, readBytes, AudioRecord.READ_BLOCKING);
@@ -470,24 +443,6 @@ public final class RootHelperDaemon {
                                 Log.e(TAG, "audio read error " + n);
                             }
                             continue;
-                        }
-                        long readDoneAt = SystemClock.elapsedRealtime();
-                        // Diagnostics: stamped as soon as the read returns, so the
-                        // app can measure how long the chunk waited to be read
-                        // and how long it then queued behind video writes.
-                        long captureAt = readDoneAt;
-                        try {
-                            if (rec.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC)) {
-                                long latencyNs = (System.nanoTime() - ts.nanoTime);
-                                if (latencyNs > 0 && latencyNs < 5_000_000_000L) {
-                                    capLatencySumNs += latencyNs;
-                                    if (latencyNs > capLatencyMaxNs) {
-                                        capLatencyMaxNs = latencyNs;
-                                    }
-                                    capLatencyCount++;
-                                }
-                            }
-                        } catch (Throwable ignored) {
                         }
                         int bytes = Math.min(n, readBytes);
                         bytes = bytes / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES;
@@ -498,30 +453,15 @@ public final class RootHelperDaemon {
                         direct.get(raw, 0, bytes);
                         synchronized (output) {
                             output.writeByte(MSG_AUDIO);
-                            output.writeInt(bytes + TS_BYTES);
-                            output.writeLong(captureAt);
+                            output.writeInt(bytes);
                             output.write(raw, 0, bytes);
                             output.flush();
                         }
                         chunks++;
                         long now = SystemClock.elapsedRealtime();
-                        if (lastLog == 0) {
+                        if (now - lastLog > 5000) {
+                            Log.i(TAG, "audio chunks sent=" + chunks);
                             lastLog = now;
-                            lastChunks = chunks;
-                        } else if (now - lastLog > 5000) {
-                            long avgLatencyMs = capLatencyCount > 0
-                                    ? capLatencySumNs / capLatencyCount / 1_000_000L : -1L;
-                            Log.i(TAG, "audio chunks sent=" + chunks
-                                    + " interval=" + ((now - lastLog) / Math.max(1, chunks - lastChunks))
-                                    + "ms bytes=" + bytes
-                                    + " capLatencyAvg=" + avgLatencyMs + "ms"
-                                    + " capLatencyMax=" + (capLatencyMaxNs / 1_000_000L) + "ms"
-                                    + " capLatencyN=" + capLatencyCount);
-                            lastLog = now;
-                            lastChunks = chunks;
-                            capLatencySumNs = 0;
-                            capLatencyMaxNs = 0;
-                            capLatencyCount = 0;
                         }
                     }
                 } catch (Throwable e) {
