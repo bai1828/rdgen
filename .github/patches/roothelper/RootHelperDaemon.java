@@ -18,6 +18,13 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 
+// Diagnostics only: AudioRecord.getTimestamp reports, per audio frame, the
+// System.nanoTime() at which that frame reached the capture pipeline. Comparing
+// it with the clock right after read() returns gives the real capture latency
+// (AudioFlinger REMOTE_SUBMIX + HAL buffering) that no timestamp we take after
+// read() can see.
+import android.media.AudioTimestamp;
+
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -444,6 +451,17 @@ public final class RootHelperDaemon {
                     int lastChunks = 0;
                     int chunks = 0;
                     int readErrors = 0;
+                    // Diagnostics: capture latency of the AudioRecord pipeline.
+                    // The value reported for one frame is the wall clock
+                    // (nanoTime) at which that frame entered the capture path;
+                    // the time right after read() returns is the wall clock at
+                    // which we got it. Their difference is the AudioFlinger
+                    // REMOTE_SUBMIX + HAL buffering delay, which is *before*
+                    // the captureAt timestamp we already send to the app.
+                    AudioTimestamp ts = new AudioTimestamp();
+                    long capLatencySumNs = 0;
+                    long capLatencyMaxNs = 0;
+                    long capLatencyCount = 0;
                     while (subscribed && running.get()) {
                         direct.clear();
                         int n = rec.read(direct, readBytes, AudioRecord.READ_BLOCKING);
@@ -453,10 +471,24 @@ public final class RootHelperDaemon {
                             }
                             continue;
                         }
+                        long readDoneAt = SystemClock.elapsedRealtime();
                         // Diagnostics: stamped as soon as the read returns, so the
                         // app can measure how long the chunk waited to be read
                         // and how long it then queued behind video writes.
-                        long captureAt = SystemClock.elapsedRealtime();
+                        long captureAt = readDoneAt;
+                        try {
+                            if (rec.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC)) {
+                                long latencyNs = (System.nanoTime() - ts.nanoTime);
+                                if (latencyNs > 0 && latencyNs < 5_000_000_000L) {
+                                    capLatencySumNs += latencyNs;
+                                    if (latencyNs > capLatencyMaxNs) {
+                                        capLatencyMaxNs = latencyNs;
+                                    }
+                                    capLatencyCount++;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
                         int bytes = Math.min(n, readBytes);
                         bytes = bytes / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES;
                         if (bytes <= 0) {
@@ -477,11 +509,19 @@ public final class RootHelperDaemon {
                             lastLog = now;
                             lastChunks = chunks;
                         } else if (now - lastLog > 5000) {
+                            long avgLatencyMs = capLatencyCount > 0
+                                    ? capLatencySumNs / capLatencyCount / 1_000_000L : -1L;
                             Log.i(TAG, "audio chunks sent=" + chunks
                                     + " interval=" + ((now - lastLog) / Math.max(1, chunks - lastChunks))
-                                    + "ms bytes=" + bytes);
+                                    + "ms bytes=" + bytes
+                                    + " capLatencyAvg=" + avgLatencyMs + "ms"
+                                    + " capLatencyMax=" + (capLatencyMaxNs / 1_000_000L) + "ms"
+                                    + " capLatencyN=" + capLatencyCount);
                             lastLog = now;
                             lastChunks = chunks;
+                            capLatencySumNs = 0;
+                            capLatencyMaxNs = 0;
+                            capLatencyCount = 0;
                         }
                     }
                 } catch (Throwable e) {
