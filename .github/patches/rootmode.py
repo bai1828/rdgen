@@ -281,6 +281,29 @@ def main():
                 '                }\n'
                 '                "check_permission" -> {\n',
             ),
+            (
+                "        val inputPer = InputService.isOpen\n",
+                "        // Root mode injects input from the helper, so the accessibility\n"
+                "        // service being off must not report input as unavailable. Every\n"
+                "        // return to the activity (HOME, screen unlock, dialog) otherwise\n"
+                "        // sends input=false and Dart writes enable-keyboard=N, which\n"
+                "        // revokes the peer's keyboard permission and leaves the\n"
+                "        // already-connected session view-only.\n"
+                "        val inputPer = InputService.isOpen || RootAgent.isEnabled()\n",
+            ),
+            (
+                '                "check_service" -> {\n'
+                "                    Companion.flutterMethodChannel?.invokeMethod(\n"
+                '                        "on_state_changed",\n'
+                '                        mapOf("name" to "input", "value" to InputService.isOpen.toString())\n'
+                "                    )\n",
+                '                "check_service" -> {\n'
+                "                    Companion.flutterMethodChannel?.invokeMethod(\n"
+                '                        "on_state_changed",\n'
+                '                        mapOf("name" to "input",\n'
+                '                            "value" to (InputService.isOpen || RootAgent.isEnabled()).toString())\n'
+                "                    )\n",
+            ),
         ],
     )
 
