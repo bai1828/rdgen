@@ -459,15 +459,16 @@ public final class RootHelperDaemon {
                         throw new IllegalStateException("getMinBufferSize=" + minBuf);
                     }
                     // Latency tuning: read in 20 ms slices (2 x 960 samples) and
-                    // keep the AudioRecord buffer just large enough to absorb
-                    // scheduling jitter. The previous configuration read a
-                    // multiple of minBuf (40 ms on this device) and sized the
-                    // buffer at twice that (80 ms), so every chunk sat on ~80 ms
-                    // of already-recorded audio before it was even read. Rust's
-                    // encoder still gets whole 960-sample batches; it just gets
-                    // them twice as often.
+                    // keep the AudioRecord buffer large enough to absorb
+                    // scheduling jitter. The read size is what bounds latency;
+                    // the buffer only buys tolerance, so it stays at 4 slices
+                    // (~80 ms) like before - a 2-slice buffer overran whenever
+                    // the writer thread waited for the video thread's
+                    // synchronized(output) slot, and the lost samples were
+                    // audible as gaps. Rust's encoder still gets whole
+                    // 960-sample batches; it just gets them twice as often.
                     int readBytes = AUDIO_BATCH_BYTES * 2;
-                    int recordBufferBytes = Math.max(minBuf, readBytes * 2);
+                    int recordBufferBytes = Math.max(minBuf, readBytes * 4);
                     rec = new AudioRecord.Builder()
                             .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                             .setAudioFormat(new AudioFormat.Builder()

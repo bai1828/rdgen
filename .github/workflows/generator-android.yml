@@ -900,6 +900,120 @@ jobs:
               if "RDGEN_AUDIO_POLL" in line or "sleep(0.005)" in line:
                   print(line.strip())
 
+      - name: queue android audio chunks instead of overwriting (root mode)
+        if: env.rootMode == 'true'
+        shell: python
+        run: |
+          # libs/scrap/src/android/ffi.rs keeps the newest raw audio chunk in a
+          # single slot; onAudioFrameUpdate overwrites whatever the encoder has
+          # not polled yet. The root helper now feeds 20 ms chunks, so a poll
+          # that lands 20 ms late silently drops a whole chunk - audible as the
+          # chopped "one burst, one gap" playback. Give audio a short FIFO
+          # (~160 ms) so a late poll only delays it. Video keeps the replace
+          # semantics it needs.
+          p = "libs/scrap/src/android/ffi.rs"
+          raw = open(p, encoding="utf-8", newline="").read()
+          if "RDGEN_AUDIO_QUEUE" in raw:
+              print("already patched; nothing to do")
+          else:
+              crlf = "\r\n" in raw
+              s = raw.replace("\r\n", "\n")
+              edits = [
+                  (
+                      "use std::ops::Not;\n",
+                      "use std::collections::VecDeque;\n"
+                      "use std::ops::Not;\n",
+                  ),
+                  (
+                      "    timeout: Duration,\n"
+                      "    enable: bool,\n"
+                      "}\n",
+                      "    timeout: Duration,\n"
+                      "    enable: bool,\n"
+                      "    pending: VecDeque<Vec<u8>>,\n"
+                      "}\n",
+                  ),
+                  (
+                      "            timeout,\n"
+                      "            enable: false,\n"
+                      "        }\n",
+                      "            timeout,\n"
+                      "            enable: false,\n"
+                      "            pending: VecDeque::new(),\n"
+                      "        }\n",
+                  ),
+                  (
+                      "        self.data = Vec::new();\n"
+                      "    }\n",
+                      "        self.data = Vec::new();\n"
+                      "        self.pending.clear();\n"
+                      "    }\n",
+                  ),
+                  (
+                      "        let src = unsafe { std::slice::from_raw_parts(data, len) };\n"
+                      "        self.data.clear();\n"
+                      "        self.data.extend_from_slice(src);\n"
+                      "        self.ready = true;\n"
+                      "        self.last_update = Instant::now();\n",
+                      "        let src = unsafe { std::slice::from_raw_parts(data, len) };\n"
+                      "        self.last_update = Instant::now();\n"
+                      "        if self.name == \"audio\" {\n"
+                      "            // RDGEN_AUDIO_QUEUE: 20 ms chunks drained by another\n"
+                      "            // task; a single slot dropped one whenever a poll\n"
+                      "            // was 20 ms late. Queue up to ~160 ms instead.\n"
+                      "            const MAX_AUDIO_PENDING: usize = 8;\n"
+                      "            if self.pending.len() >= MAX_AUDIO_PENDING {\n"
+                      "                self.pending.pop_front();\n"
+                      "            }\n"
+                      "            self.pending.push_back(src.to_vec());\n"
+                      "            self.ready = true;\n"
+                      "            return;\n"
+                      "        }\n"
+                      "        self.data.clear();\n"
+                      "        self.data.extend_from_slice(src);\n"
+                      "        self.ready = true;\n",
+                  ),
+                  (
+                      "        if self.last_update.elapsed() > self.timeout {\n"
+                      "            log::trace!(\"Failed to take {} raw,timeout!\", self.name);\n"
+                      "            return None;\n"
+                      "        }\n"
+                      "        self.ready = false;\n",
+                      "        if self.last_update.elapsed() > self.timeout {\n"
+                      "            log::trace!(\"Failed to take {} raw,timeout!\", self.name);\n"
+                      "            self.pending.clear();\n"
+                      "            return None;\n"
+                      "        }\n"
+                      "        if self.name == \"audio\" {\n"
+                      "            // RDGEN_AUDIO_QUEUE: drain the oldest queued chunk first.\n"
+                      "            if let Some(data) = self.pending.pop_front() {\n"
+                      "                *dst = data;\n"
+                      "                self.ready = !self.pending.is_empty();\n"
+                      "                return Some(());\n"
+                      "            }\n"
+                      "            self.ready = false;\n"
+                      "            return None;\n"
+                      "        }\n"
+                      "        self.ready = false;\n",
+                  ),
+              ]
+              for old, new in edits:
+                  if new in s:
+                      continue
+                  if s.count(old) != 1:
+                      raise SystemExit(
+                          "audio queue patch: anchor matched %d (expected 1): %r"
+                          % (s.count(old), old[:60])
+                      )
+                  s = s.replace(old, new, 1)
+              if crlf:
+                  s = s.replace("\n", "\r\n")
+              open(p, "w", encoding="utf-8", newline="").write(s)
+              print("audio queue patch applied (crlf=%s)" % crlf)
+          for line in open(p, encoding="utf-8").read().splitlines():
+              if "RDGEN_AUDIO_QUEUE" in line or "pending" in line:
+                  print(line.strip())
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |
