@@ -9,6 +9,8 @@ import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaRecorder;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -85,6 +87,25 @@ public final class RootHelperDaemon {
     private volatile boolean subscribed = false;
     private volatile Thread videoThread;
     private volatile Thread audioThread;
+
+    /**
+     * Frame-available signal. acquireLatestImage() returns null straight away
+     * when the screen has not changed, so pumping in a tight loop pegged one
+     * core at 100% for the whole session. The ImageReader listener sets this
+     * flag and wakes the pump instead, so an idle screen costs nothing.
+     */
+    private final Object videoSignal = new Object();
+    private volatile boolean videoFrameAvailable = false;
+    private HandlerThread imageThread;
+
+    /**
+     * video_qos::FPS in the Rust server is the ceiling it will ever ask for
+     * (INIT_FPS is 15, the adaptor tops out at 30). The display can recompose
+     * faster than that (~55 fps on this device), and every extra frame is 1.4 MB
+     * of memcpy + socket, so send at most 30 fps and let the newest pending
+     * frame win.
+     */
+    private static final long VIDEO_MIN_INTERVAL_MS = 33;
 
     private RootHelperDaemon(int width, int height, int dpi, String token) {
         this.width = width;
@@ -206,6 +227,10 @@ public final class RootHelperDaemon {
     private void teardownSession() {
         subscribed = false;
         out = null;
+        synchronized (videoSignal) {
+            videoFrameAvailable = true;
+            videoSignal.notifyAll();
+        }
         joinQuietly(audioThread);
         joinQuietly(videoThread);
         audioThread = null;
@@ -234,6 +259,13 @@ public final class RootHelperDaemon {
                 Log.w(TAG, "image reader close failed: " + t);
             }
             imageReader = null;
+        }
+        if (imageThread != null) {
+            try {
+                imageThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+            imageThread = null;
         }
         if (audioRecord != null) {
             try {
@@ -310,6 +342,20 @@ public final class RootHelperDaemon {
 
     private void createVideoSource() throws Exception {
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4);
+        // Wake the video pump on demand instead of letting it spin on
+        // acquireLatestImage(). A dedicated HandlerThread because the daemon
+        // never runs Looper.loop() on its main thread.
+        imageThread = new HandlerThread("rd-image");
+        imageThread.start();
+        imageReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+            @Override
+            public void onImageAvailable(ImageReader reader) {
+                synchronized (videoSignal) {
+                    videoFrameAvailable = true;
+                    videoSignal.notifyAll();
+                }
+            }
+        }, new Handler(imageThread.getLooper()));
         Surface surface = imageReader.getSurface();
         Object displayManager = systemService("display");
         if (displayManager == null) {
@@ -332,18 +378,66 @@ public final class RootHelperDaemon {
         byte[] packed = new byte[width * height * 4];
         long lastLog = 0;
         int sent = 0;
+        long lastSentAt = 0;
+        ImageReader reader;
         while (subscribed && running.get()) {
             Image image = null;
             try {
-                image = imageReader.acquireLatestImage();
+                reader = imageReader;
+                if (reader == null) {
+                    break;
+                }
+                // Clear the flag before acquiring so a frame that arrives
+                // between these two steps cannot be missed.
+                synchronized (videoSignal) {
+                    videoFrameAvailable = false;
+                }
+                image = reader.acquireLatestImage();
                 if (image == null) {
+                    synchronized (videoSignal) {
+                        if (!videoFrameAvailable) {
+                            try {
+                                videoSignal.wait(50);
+                            } catch (InterruptedException ignored) {
+                                break;
+                            }
+                        }
+                    }
                     continue;
+                }
+                long frameAt = SystemClock.elapsedRealtime();
+                if (lastSentAt != 0) {
+                    long wait = VIDEO_MIN_INTERVAL_MS - (frameAt - lastSentAt);
+                    if (wait > 0) {
+                        // Too soon for another frame. Wait out the rest of the
+                        // interval instead of dropping: the screen state this
+                        // frame carries must still reach the client even if it
+                        // was the last change before going idle. After the wait
+                        // the newest frame wins.
+                        try {
+                            Thread.sleep(wait);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                        if (!subscribed || !running.get()) {
+                            break;
+                        }
+                        Image newer = reader.acquireLatestImage();
+                        if (newer != null) {
+                            image.close();
+                            image = newer;
+                            frameAt = SystemClock.elapsedRealtime();
+                        }
+                    }
                 }
                 Image.Plane plane = image.getPlanes()[0];
                 ByteBuffer src = plane.getBuffer();
                 int rowStride = plane.getRowStride();
                 src.rewind();
                 int rowBytes = width * 4;
+                if (sent == 0) {
+                    Log.i(TAG, "video stride=" + rowStride + " rowBytes=" + rowBytes);
+                }
                 // ImageReader row stride can exceed width*4; repack so the app
                 // receives tightly packed RGBA, which is what
                 // FFI.onVideoFrameUpdate expects.
@@ -365,6 +459,7 @@ public final class RootHelperDaemon {
                     output.write(packed);
                     output.flush();
                 }
+                lastSentAt = frameAt;
                 sent++;
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastLog > 5000) {
