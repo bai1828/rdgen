@@ -65,7 +65,9 @@ public final class RootHelperDaemon {
     static final byte CMD_KEY = 'K';
     static final byte CMD_QUIT = 'Q';
 
-    private static final int PROTOCOL_VERSION = 1;
+    private static final int PROTOCOL_VERSION = 2;
+    /** Every video/audio payload starts with the daemon's capture timestamp. */
+    private static final int TS_BYTES = 8;
     private static final int AUDIO_RATE = 48000;
     private static final int AUDIO_CHANNELS = 2;
     /** RustDesk's Android audio encoder consumes exact 960-sample batches. */
@@ -331,6 +333,7 @@ public final class RootHelperDaemon {
     private void pumpVideo(DataOutputStream output) {
         byte[] packed = new byte[width * height * 4];
         long lastLog = 0;
+        int lastSent = 0;
         int sent = 0;
         while (subscribed && running.get()) {
             Image image = null;
@@ -339,6 +342,8 @@ public final class RootHelperDaemon {
                 if (image == null) {
                     continue;
                 }
+                // Diagnostics: measure from the moment the frame is available.
+                long captureAt = SystemClock.elapsedRealtime();
                 Image.Plane plane = image.getPlanes()[0];
                 ByteBuffer src = plane.getBuffer();
                 int rowStride = plane.getRowStride();
@@ -361,15 +366,22 @@ public final class RootHelperDaemon {
                 }
                 synchronized (output) {
                     output.writeByte(MSG_VIDEO);
-                    output.writeInt(packed.length);
+                    output.writeInt(packed.length + TS_BYTES);
+                    output.writeLong(captureAt);
                     output.write(packed);
                     output.flush();
                 }
                 sent++;
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastLog > 5000) {
-                    Log.i(TAG, "video frames sent=" + sent);
+                if (lastLog == 0) {
                     lastLog = now;
+                    lastSent = sent;
+                } else if (now - lastLog > 5000) {
+                    Log.i(TAG, "video frames sent=" + sent
+                            + " interval=" + ((now - lastLog) / Math.max(1, sent - lastSent))
+                            + "ms bytes=" + packed.length);
+                    lastLog = now;
+                    lastSent = sent;
                 }
             } catch (IOException io) {
                 Log.w(TAG, "video write failed: " + io);
@@ -429,6 +441,7 @@ public final class RootHelperDaemon {
                     ByteBuffer direct = ByteBuffer.allocateDirect(readBytes);
                     byte[] raw = new byte[readBytes];
                     long lastLog = 0;
+                    int lastChunks = 0;
                     int chunks = 0;
                     int readErrors = 0;
                     while (subscribed && running.get()) {
@@ -440,6 +453,10 @@ public final class RootHelperDaemon {
                             }
                             continue;
                         }
+                        // Diagnostics: stamped as soon as the read returns, so the
+                        // app can measure how long the chunk waited to be read
+                        // and how long it then queued behind video writes.
+                        long captureAt = SystemClock.elapsedRealtime();
                         int bytes = Math.min(n, readBytes);
                         bytes = bytes / AUDIO_BATCH_BYTES * AUDIO_BATCH_BYTES;
                         if (bytes <= 0) {
@@ -449,15 +466,22 @@ public final class RootHelperDaemon {
                         direct.get(raw, 0, bytes);
                         synchronized (output) {
                             output.writeByte(MSG_AUDIO);
-                            output.writeInt(bytes);
+                            output.writeInt(bytes + TS_BYTES);
+                            output.writeLong(captureAt);
                             output.write(raw, 0, bytes);
                             output.flush();
                         }
                         chunks++;
                         long now = SystemClock.elapsedRealtime();
-                        if (now - lastLog > 5000) {
-                            Log.i(TAG, "audio chunks sent=" + chunks);
+                        if (lastLog == 0) {
                             lastLog = now;
+                            lastChunks = chunks;
+                        } else if (now - lastLog > 5000) {
+                            Log.i(TAG, "audio chunks sent=" + chunks
+                                    + " interval=" + ((now - lastLog) / Math.max(1, chunks - lastChunks))
+                                    + "ms bytes=" + bytes);
+                            lastLog = now;
+                            lastChunks = chunks;
                         }
                     }
                 } catch (Throwable e) {
