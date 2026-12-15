@@ -262,14 +262,21 @@ object RootBridge {
 
     // --------------------------------------------------------------- input --
 
-    /** @param mask MotionEvent action mask, x/y normalised to 0..1 */
-    fun sendPointer(mask: Int, x: Float, y: Float, screenW: Int, screenH: Int, mouse: Boolean) {
-        val payload = ByteBuffer.allocate(20)
+    /**
+     * @param mask  RustDesk's mouse mask `(type & 7) | (button << 3)` or a touch
+     *              pan mask; the daemon translates it to an Android action
+     * @param x     horizontal position in captured-screen pixels
+     * @param y     vertical position in captured-screen pixels
+     */
+    fun sendPointer(mask: Int, x: Int, y: Int, mouse: Boolean) {
+        // Rust hands us coordinates in the captured (possibly half-scaled)
+        // space, while the daemon injects into the real display. Apply the same
+        // scale InputService uses.
+        val scale = if (SCREEN_INFO.scale > 1) SCREEN_INFO.scale else 1
+        val payload = ByteBuffer.allocate(12)
         payload.putInt(mask)
-        payload.putFloat(x)
-        payload.putFloat(y)
-        payload.putInt(screenW)
-        payload.putInt(screenH)
+        payload.putInt(x * scale)
+        payload.putInt(y * scale)
         sendCommand(if (mouse) CMD_MOUSE else CMD_TOUCH, payload.array())
     }
 

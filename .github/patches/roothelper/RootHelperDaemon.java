@@ -12,6 +12,7 @@ import android.media.MediaRecorder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -260,8 +261,10 @@ public final class RootHelperDaemon {
                 in.readFully(payload);
                 switch (type) {
                     case CMD_TOUCH:
+                        injectPointer(payload, false);
+                        break;
                     case CMD_MOUSE:
-                        injectPointer(payload);
+                        injectPointer(payload, true);
                         break;
                     case CMD_KEY:
                         injectKey(payload);
@@ -480,32 +483,263 @@ public final class RootHelperDaemon {
 
     // ---------------------------------------------------------------- input --
 
+    // RustDesk's mouse mask is `(type & 7) | (button << 3)`, not an Android
+    // action. Using it verbatim meant LEFT_DOWN=9 was injected as
+    // AMOTION_EVENT_ACTION_HOVER_ENTER and LEFT_UP=10 as an invalid action, so
+    // the pointer stayed down forever and InputDispatcher rejected everything
+    // after it ("inject failed action=0" once the pointer is already down).
+    private static final int MOUSE_TYPE_MASK = 7;
+    private static final int MOUSE_TYPE_MOVE = 0;
+    private static final int MOUSE_TYPE_DOWN = 1;
+    private static final int MOUSE_TYPE_UP = 2;
+    private static final int MOUSE_TYPE_WHEEL = 3;
+    private static final int BUTTON_LEFT = 1;
+    private static final int BUTTON_RIGHT = 2;
+    private static final int BUTTON_WHEEL = 4;
+    private static final int BUTTON_BACK = 8;
+
+    /** Touch pan masks sent for PointerDeviceEvent.TouchEvent. */
+    private static final int TOUCH_PAN_START = 4;
+    private static final int TOUCH_PAN_UPDATE = 5;
+    private static final int TOUCH_PAN_END = 6;
+
+    private static final int LONG_PRESS_MS = 700;
+    private static final int RECENTS_DELAY_MS = 200;
+
+    private long downTime;
+    private boolean pointerDown;
+    private float lastX;
+    private float lastY;
+    private boolean recentsScheduled;
+    private boolean recentsFired;
+
     /**
-     * payload: [int mask][float x][float y][int screenW][int screenH]
-     * x/y arrive as normalised floats in 0..1 and are scaled here.
+     * payload: [int mask][int x][int y], x/y already in display pixels.
+     * `mouse` selects between the mouse mask encoding and the touch pan masks.
      */
-    private void injectPointer(byte[] payload) {
+    private void injectPointer(byte[] payload, boolean mouse) {
         try {
             ByteBuffer b = ByteBuffer.wrap(payload);
             int mask = b.getInt();
-            float nx = b.getFloat();
-            float ny = b.getFloat();
-            int sw = b.getInt();
-            int sh = b.getInt();
-            float x = nx * sw;
-            float y = ny * sh;
-            long now = SystemClock.uptimeMillis();
-            int action = mask;
-            MotionEvent ev = MotionEvent.obtain(now, now, action, x, y, 0);
-            boolean ok = inject(ev);
-            ev.recycle();
-            if (!ok) {
-                Log.w(TAG, "inject failed action=" + action);
+            int x = b.getInt();
+            int y = b.getInt();
+            if (mouse) {
+                handleMouse(mask, x, y);
+            } else {
+                handleTouch(mask, x, y);
             }
         } catch (Throwable t) {
             Log.w(TAG, "injectPointer error: " + t);
         }
     }
+
+    private void handleTouch(int mask, int x, int y) {
+        switch (mask) {
+            case TOUCH_PAN_START:
+                pointerCancel();
+                pointerDownAt(x, y);
+                break;
+            case TOUCH_PAN_UPDATE:
+                if (pointerDown) {
+                    pointerMoveTo(x, y);
+                } else {
+                    pointerDownAt(x, y);
+                }
+                break;
+            case TOUCH_PAN_END:
+                if (pointerDown) {
+                    pointerUpAt(x, y);
+                }
+                break;
+            default:
+                // A bare tap arrives as a mouse event, not as a touch event.
+                break;
+        }
+    }
+
+    private void handleMouse(int mask, int x, int y) {
+        int type = mask & MOUSE_TYPE_MASK;
+        int buttons = mask >> 3;
+        switch (type) {
+            case MOUSE_TYPE_MOVE:
+                // mask 0 is a plain hover; Android has nothing to drag, so only
+                // replay it while a button is actually held.
+                if (pointerDown) {
+                    pointerMoveTo(x, y);
+                } else {
+                    lastX = x;
+                    lastY = y;
+                }
+                break;
+            case MOUSE_TYPE_DOWN:
+                if ((buttons & BUTTON_WHEEL) != 0) {
+                    scheduleRecents();
+                } else if ((buttons & BUTTON_RIGHT) != 0) {
+                    lastX = x;
+                    lastY = y;
+                } else if ((buttons & BUTTON_LEFT) != 0) {
+                    pointerCancel();
+                    pointerDownAt(x, y);
+                }
+                break;
+            case MOUSE_TYPE_UP:
+                if ((buttons & BUTTON_WHEEL) != 0) {
+                    handleWheelButtonUp();
+                } else if ((buttons & BUTTON_BACK) != 0) {
+                    tapKey(KeyEvent.KEYCODE_BACK);
+                } else if ((buttons & BUTTON_RIGHT) != 0) {
+                    injectLongPress(x, y);
+                } else if ((buttons & BUTTON_LEFT) != 0) {
+                    if (pointerDown) {
+                        pointerUpAt(x, y);
+                    }
+                }
+                break;
+            case MOUSE_TYPE_WHEEL:
+                // For a wheel tick Rust sends the delta in y, not a position.
+                scrollBy(y);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private synchronized void pointerDownAt(int x, int y) {
+        long now = SystemClock.uptimeMillis();
+        downTime = now;
+        pointerDown = true;
+        lastX = x;
+        lastY = y;
+        sendMotion(downTime, now, MotionEvent.ACTION_DOWN, x, y);
+    }
+
+    private synchronized void pointerMoveTo(int x, int y) {
+        lastX = x;
+        lastY = y;
+        sendMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y);
+    }
+
+    private synchronized void pointerUpAt(int x, int y) {
+        lastX = x;
+        lastY = y;
+        pointerDown = false;
+        sendMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y);
+    }
+
+    /** Drops a pointer that was left down (new gesture, or a lost UP). */
+    private synchronized void pointerCancel() {
+        if (!pointerDown) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        pointerDown = false;
+        sendMotion(downTime, now, MotionEvent.ACTION_CANCEL, lastX, lastY);
+    }
+
+    private boolean sendMotion(long down, long eventTime, int action, float x, float y) {
+        MotionEvent ev = MotionEvent.obtain(down, eventTime, action, x, y, 0);
+        // Without a real source InputDispatcher sees SOURCE_CLASS_POINTER only
+        // and cannot match the event to a window's input config.
+        ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        boolean ok = inject(ev);
+        ev.recycle();
+        if (!ok) {
+            Log.w(TAG, "inject failed action=" + action + " x=" + x + " y=" + y);
+        }
+        return ok;
+    }
+
+    /**
+     * Replays a long press: Android has no injectable "long press" flag, the
+     * hold has to be real time between DOWN and UP.
+     */
+    private void injectLongPress(int x, int y) {
+        pointerCancel();
+        pointerDownAt(x, y);
+        PointerHold hold = new PointerHold(x, y, LONG_PRESS_MS);
+        Thread t = new Thread(hold, "rd-longpress");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private final class PointerHold implements Runnable {
+        private final int x;
+        private final int y;
+        private final long holdMs;
+
+        PointerHold(int x, int y, long holdMs) {
+            this.x = x;
+            this.y = y;
+            this.holdMs = holdMs;
+        }
+
+        @Override
+        public void run() {
+            try {
+                Thread.sleep(holdMs);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            synchronized (RootHelperDaemon.this) {
+                if (pointerDown) {
+                    pointerUpAt(x, y);
+                }
+            }
+        }
+    }
+
+    /** Wheel-button hold = recents, quick tap = home (matches InputService). */
+    private void scheduleRecents() {
+        if (recentsScheduled) {
+            return;
+        }
+        recentsScheduled = true;
+        recentsFired = false;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(RECENTS_DELAY_MS);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                if (recentsScheduled) {
+                    recentsFired = true;
+                    tapKey(KeyEvent.KEYCODE_APP_SWITCH);
+                }
+            }
+        }, "rd-recents");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void handleWheelButtonUp() {
+        boolean fired = recentsFired;
+        recentsScheduled = false;
+        recentsFired = false;
+        if (!fired) {
+            tapKey(KeyEvent.KEYCODE_HOME);
+        }
+    }
+
+    /** Scroll as a short drag; Android exposes no injectable wheel axis. */
+    private void scrollBy(int delta) {
+        if (delta == 0 || pointerDown) {
+            return;
+        }
+        int step = delta < 0 ? -MOUSE_WHEEL_STEP : MOUSE_WHEEL_STEP;
+        int x = (int) lastX;
+        int from = (int) lastY;
+        int to = from + step;
+        if (to < 1 || to > height - 1 || from < 0 || from > height - 1) {
+            return;
+        }
+        pointerDownAt(x, from);
+        pointerMoveTo(x, (from + to) / 2);
+        pointerUpAt(x, to);
+    }
+
+    private static final int MOUSE_WHEEL_STEP = 90;
 
     /** payload: [int action][int keyCode][int metaState] */
     private void injectKey(byte[] payload) {
@@ -514,15 +748,33 @@ public final class RootHelperDaemon {
             int action = b.getInt();
             int keyCode = b.getInt();
             int meta = b.getInt();
-            long now = SystemClock.uptimeMillis();
-            KeyEvent ev = new KeyEvent(now, now, action, keyCode, 0, meta);
-            boolean ok = inject(ev);
-            if (!ok) {
-                Log.w(TAG, "inject key failed code=" + keyCode);
+            if (keyCode == 0) {
+                // KeyEventConverter yields 0 for anything it cannot map.
+                return;
             }
+            long now = SystemClock.uptimeMillis();
+            sendKeyEvent(now, now, action, keyCode, meta);
         } catch (Throwable t) {
             Log.w(TAG, "injectKey error: " + t);
         }
+    }
+
+    private void tapKey(int keyCode) {
+        long now = SystemClock.uptimeMillis();
+        sendKeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0);
+        sendKeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0);
+    }
+
+    private boolean sendKeyEvent(long down, long eventTime, int action, int keyCode, int meta) {
+        KeyEvent ev = new KeyEvent(down, eventTime, action, keyCode, 0, meta);
+        // The 6-arg constructor already sets SOURCE_KEYBOARD; keep it explicit
+        // so a future Android change cannot leave it at SOURCE_UNKNOWN.
+        ev.setSource(InputDevice.SOURCE_KEYBOARD);
+        boolean ok = inject(ev);
+        if (!ok) {
+            Log.w(TAG, "inject key failed code=" + keyCode + " action=" + action);
+        }
+        return ok;
     }
 
     private boolean inject(InputEvent ev) {
