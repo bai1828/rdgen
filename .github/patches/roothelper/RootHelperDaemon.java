@@ -791,7 +791,15 @@ public final class RootHelperDaemon {
         }
     }
 
-    /** Scroll as a short drag; Android exposes no injectable wheel axis. */
+    /**
+     * Scroll as a short drag; Android exposes no injectable wheel axis.
+     *
+     * The drag has to take real time. Issuing DOWN, MOVE and UP in the same
+     * millisecond leaves a zero-length velocity trail and the gesture is
+     * ignored (verified on the Android 15 emulator: a list does not move at
+     * all), so one wheel tick is spread over ~50ms like InputService's
+     * WHEEL_DURATION stroke.
+     */
     private void scrollBy(int delta) {
         if (delta == 0 || pointerDown) {
             return;
@@ -803,11 +811,23 @@ public final class RootHelperDaemon {
             return;
         }
         pointerDownAt(pointerX, from);
+        sleepQuietly(WHEEL_DELAY_MS);
         pointerMoveTo(pointerX, (from + to) / 2);
+        sleepQuietly(WHEEL_DELAY_MS);
         pointerUpAt(pointerX, to);
+        sleepQuietly(WHEEL_DELAY_MS);
+    }
+
+    private void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static final int MOUSE_WHEEL_STEP = 90;
+    private static final long WHEEL_DELAY_MS = 16;
 
     /** payload: [int action][int keyCode][int metaState] */
     private void injectKey(byte[] payload) {
