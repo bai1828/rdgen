@@ -570,6 +570,27 @@ public final class RootHelperDaemon {
     private static final int LONG_PRESS_MS = 700;
     private static final int RECENTS_DELAY_MS = 200;
 
+    /**
+     * A mouse DOWN is held back this long before ACTION_DOWN goes to the host.
+     *
+     * A touch controller sends one tap as two presses: a DOWN at finger-down
+     * (input_model.dart's onLongPressDown hook, used for mobile peers) and a
+     * second DOWN+CANCEL+DOWN+UP only once the Tap recognizer wins - which is
+     * delayed by Flutter's double-tap timeout, so the second press arrives
+     * 350-450ms after the first. Injecting the first press immediately makes
+     * soft keyboards (Trime's long-press threshold is ~300ms) commit the
+     * long-press symbol for the held press and then the letter for the second
+     * one: tapping q/w/e typed "!q@w#e". InputService never sees this because
+     * dispatchGesture() only runs on UP and measures the duration from the
+     * last startGesture(), which the second DOWN resets.
+     *
+     * Holding the DOWN keeps that abandoned first press off the host, while
+     * drags still get a live DOWN as soon as the pointer moves.
+     */
+    private static final long PENDING_PRESS_MS = 250;
+    /** Press duration of a tap that was released before the DOWN was flushed. */
+    private static final long TAP_HOLD_MS = 16;
+
     private long downTime;
     private boolean pointerDown;
     /**
@@ -581,6 +602,10 @@ public final class RootHelperDaemon {
      */
     private int pointerX;
     private int pointerY;
+    private boolean pendingDown;
+    private int pendingX;
+    private int pendingY;
+    private long pendingSeq;
     private boolean recentsScheduled;
     private boolean recentsFired;
 
@@ -607,6 +632,7 @@ public final class RootHelperDaemon {
     private void handleTouch(int mask, int x, int y) {
         switch (mask) {
             case TOUCH_PAN_START:
+                cancelPendingDown();
                 pointerCancel();
                 pointerX = Math.max(0, x);
                 pointerY = Math.max(0, y);
@@ -645,6 +671,12 @@ public final class RootHelperDaemon {
                 // The only mouse event that carries a real position.
                 pointerX = x;
                 pointerY = y;
+                if (pendingDown) {
+                    // Movement means it is a drag, not an abandoned tap press.
+                    if (pointerX != pendingX || pointerY != pendingY) {
+                        flushPendingDown();
+                    }
+                }
                 if (pointerDown) {
                     pointerMoveTo(pointerX, pointerY);
                 }
@@ -653,8 +685,7 @@ public final class RootHelperDaemon {
                 if ((buttons & BUTTON_WHEEL) != 0) {
                     scheduleRecents();
                 } else if ((buttons & BUTTON_LEFT) != 0) {
-                    pointerCancel();
-                    pointerDownAt(pointerX, pointerY);
+                    onLeftDown();
                 }
                 break;
             case MOUSE_TYPE_UP:
@@ -665,9 +696,7 @@ public final class RootHelperDaemon {
                 } else if ((buttons & BUTTON_RIGHT) != 0) {
                     injectLongPress(pointerX, pointerY);
                 } else if ((buttons & BUTTON_LEFT) != 0) {
-                    if (pointerDown) {
-                        pointerUpAt(pointerX, pointerY);
-                    }
+                    onLeftUp();
                 }
                 break;
             case MOUSE_TYPE_WHEEL:
@@ -676,6 +705,81 @@ public final class RootHelperDaemon {
                 break;
             default:
                 break;
+        }
+    }
+
+    /**
+     * LEFT DOWN: start a pending press instead of injecting ACTION_DOWN right
+     * away, see [PENDING_PRESS_MS]. The press is flushed when the pointer
+     * moves (drag), when the hold timer expires (real long press), or turned
+     * into a complete tap when the matching UP arrives first.
+     */
+    private synchronized void onLeftDown() {
+        if (pendingDown) {
+            // Duplicate press of one tap (the controller sends another DOWN
+            // when its Tap recognizer resolves); the UP that follows ends the
+            // pending press, so ignore this one.
+            return;
+        }
+        if (pointerDown) {
+            // A new press while one was left down restarts it.
+            pointerCancel();
+            pointerDownAt(pointerX, pointerY);
+            return;
+        }
+        pendingDown = true;
+        pendingX = pointerX;
+        pendingY = pointerY;
+        final long seq = ++pendingSeq;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(PENDING_PRESS_MS);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                synchronized (RootHelperDaemon.this) {
+                    if (pendingDown && pendingSeq == seq) {
+                        pendingDown = false;
+                        pointerDownAt(pendingX, pendingY);
+                    }
+                }
+            }
+        }, "rd-press");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private synchronized void flushPendingDown() {
+        if (!pendingDown) {
+            return;
+        }
+        pendingDown = false;
+        pendingSeq++;
+        pointerDownAt(pendingX, pendingY);
+    }
+
+    private synchronized void cancelPendingDown() {
+        pendingDown = false;
+        pendingSeq++;
+    }
+
+    private synchronized void onLeftUp() {
+        if (pendingDown) {
+            // The press never reached the host; replay the whole gesture as a
+            // short tap now, the same shape InputService's gesture produces.
+            pendingDown = false;
+            pendingSeq++;
+            int x = pendingX;
+            int y = pendingY;
+            pointerDownAt(x, y);
+            sleepQuietly(TAP_HOLD_MS);
+            pointerUpAt(x, y);
+            return;
+        }
+        if (pointerDown) {
+            pointerUpAt(pointerX, pointerY);
         }
     }
 
@@ -723,6 +827,7 @@ public final class RootHelperDaemon {
      * hold has to be real time between DOWN and UP.
      */
     private void injectLongPress(int x, int y) {
+        cancelPendingDown();
         pointerCancel();
         pointerDownAt(x, y);
         PointerHold hold = new PointerHold(x, y, LONG_PRESS_MS);
@@ -801,7 +906,7 @@ public final class RootHelperDaemon {
      * WHEEL_DURATION stroke.
      */
     private void scrollBy(int delta) {
-        if (delta == 0 || pointerDown) {
+        if (delta == 0 || pointerDown || pendingDown) {
             return;
         }
         int step = delta < 0 ? -MOUSE_WHEEL_STEP : MOUSE_WHEEL_STEP;
