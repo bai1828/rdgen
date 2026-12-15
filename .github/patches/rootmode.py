@@ -371,6 +371,11 @@ def main():
                 "        showToast('${translate(\"Failed\")}: Display over other apps');\n"
                 "        return;\n"
                 "      }\n"
+                "      // Root mode brings the host up by itself and never goes through\n"
+                "      // toggleService(), which is where the Android 13+ notification\n"
+                "      // prompt normally runs. Ask here so the foreground service\n"
+                "      // notification is allowed to show.\n"
+                "      await checkRequestNotificationPermission();\n"
                 "      // invokeMethod is typed Future<bool> in the FFI interface, so a\n"
                 "      // Map result has to go through the generic variant.\n"
                 "      final res = await parent.target\n"
@@ -419,6 +424,22 @@ def main():
                 "      return;\n"
                 "    }\n"
                 "    _isStart = true;\n",
+            ),
+            (
+                "      await checkRequestNotificationPermission();\n"
+                "      if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {\n"
+                "        await checkFloatingWindowPermission();\n"
+                "      }\n",
+                "      // Root mode already asked for the notification permission when\n"
+                "      // it was switched on, and startService() enforces the overlay\n"
+                "      // gate itself, so neither prompt belongs on the root path.\n"
+                "      if (!_rootModeOk) {\n"
+                "        await checkRequestNotificationPermission();\n"
+                "        if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) !=\n"
+                "            'Y') {\n"
+                "          await checkFloatingWindowPermission();\n"
+                "        }\n"
+                "      }\n",
             ),
         ],
     )
@@ -533,7 +554,9 @@ def main():
         (
             "flutter/lib/models/server_model.dart",
             ["bool get rootModeOk", "toggleRootMode()", "_applyRootManagedPermissions",
-             "_ensureOverlayPermission", "kSystemAlertWindow"],
+             "_ensureOverlayPermission", "kSystemAlertWindow",
+             "await checkRequestNotificationPermission();",
+             "if (!_rootModeOk) {"],
         ),
         (
             "flutter/lib/mobile/pages/server_page.dart",
