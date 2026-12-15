@@ -508,8 +508,15 @@ public final class RootHelperDaemon {
 
     private long downTime;
     private boolean pointerDown;
-    private float lastX;
-    private float lastY;
+    /**
+     * Last absolute pointer position, in real display pixels. The client only
+     * carries a position on mouse MOVE events; every other mouse event arrives
+     * with x = y = 0 (input_model.dart processEventToPeer zeroes them on
+     * down/up/buttons), so the host has to remember it - this mirrors
+     * InputService's mouseX/mouseY.
+     */
+    private int pointerX;
+    private int pointerY;
     private boolean recentsScheduled;
     private boolean recentsFired;
 
@@ -537,19 +544,28 @@ public final class RootHelperDaemon {
         switch (mask) {
             case TOUCH_PAN_START:
                 pointerCancel();
-                pointerDownAt(x, y);
+                pointerX = Math.max(0, x);
+                pointerY = Math.max(0, y);
+                pointerDownAt(pointerX, pointerY);
                 break;
             case TOUCH_PAN_UPDATE:
+                // A pan update carries the movement delta, not a position:
+                // input_model.dart sends the trackpad delta for Android peers,
+                // and InputService subtracts it for the same reason.
+                pointerX = Math.max(0, pointerX - x);
+                pointerY = Math.max(0, pointerY - y);
                 if (pointerDown) {
-                    pointerMoveTo(x, y);
+                    pointerMoveTo(pointerX, pointerY);
                 } else {
-                    pointerDownAt(x, y);
+                    pointerDownAt(pointerX, pointerY);
                 }
                 break;
             case TOUCH_PAN_END:
                 if (pointerDown) {
-                    pointerUpAt(x, y);
+                    pointerUpAt(pointerX, pointerY);
                 }
+                pointerX = Math.max(0, x);
+                pointerY = Math.max(0, y);
                 break;
             default:
                 // A bare tap arrives as a mouse event, not as a touch event.
@@ -562,24 +578,19 @@ public final class RootHelperDaemon {
         int buttons = mask >> 3;
         switch (type) {
             case MOUSE_TYPE_MOVE:
-                // mask 0 is a plain hover; Android has nothing to drag, so only
-                // replay it while a button is actually held.
+                // The only mouse event that carries a real position.
+                pointerX = x;
+                pointerY = y;
                 if (pointerDown) {
-                    pointerMoveTo(x, y);
-                } else {
-                    lastX = x;
-                    lastY = y;
+                    pointerMoveTo(pointerX, pointerY);
                 }
                 break;
             case MOUSE_TYPE_DOWN:
                 if ((buttons & BUTTON_WHEEL) != 0) {
                     scheduleRecents();
-                } else if ((buttons & BUTTON_RIGHT) != 0) {
-                    lastX = x;
-                    lastY = y;
                 } else if ((buttons & BUTTON_LEFT) != 0) {
                     pointerCancel();
-                    pointerDownAt(x, y);
+                    pointerDownAt(pointerX, pointerY);
                 }
                 break;
             case MOUSE_TYPE_UP:
@@ -588,10 +599,10 @@ public final class RootHelperDaemon {
                 } else if ((buttons & BUTTON_BACK) != 0) {
                     tapKey(KeyEvent.KEYCODE_BACK);
                 } else if ((buttons & BUTTON_RIGHT) != 0) {
-                    injectLongPress(x, y);
+                    injectLongPress(pointerX, pointerY);
                 } else if ((buttons & BUTTON_LEFT) != 0) {
                     if (pointerDown) {
-                        pointerUpAt(x, y);
+                        pointerUpAt(pointerX, pointerY);
                     }
                 }
                 break;
@@ -608,20 +619,14 @@ public final class RootHelperDaemon {
         long now = SystemClock.uptimeMillis();
         downTime = now;
         pointerDown = true;
-        lastX = x;
-        lastY = y;
         sendMotion(downTime, now, MotionEvent.ACTION_DOWN, x, y);
     }
 
     private synchronized void pointerMoveTo(int x, int y) {
-        lastX = x;
-        lastY = y;
         sendMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y);
     }
 
     private synchronized void pointerUpAt(int x, int y) {
-        lastX = x;
-        lastY = y;
         pointerDown = false;
         sendMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y);
     }
@@ -633,7 +638,7 @@ public final class RootHelperDaemon {
         }
         long now = SystemClock.uptimeMillis();
         pointerDown = false;
-        sendMotion(downTime, now, MotionEvent.ACTION_CANCEL, lastX, lastY);
+        sendMotion(downTime, now, MotionEvent.ACTION_CANCEL, pointerX, pointerY);
     }
 
     private boolean sendMotion(long down, long eventTime, int action, float x, float y) {
@@ -728,15 +733,14 @@ public final class RootHelperDaemon {
             return;
         }
         int step = delta < 0 ? -MOUSE_WHEEL_STEP : MOUSE_WHEEL_STEP;
-        int x = (int) lastX;
-        int from = (int) lastY;
-        int to = from + step;
-        if (to < 1 || to > height - 1 || from < 0 || from > height - 1) {
+        int from = pointerY;
+        int to = Math.max(0, from + step);
+        if (to == from) {
             return;
         }
-        pointerDownAt(x, from);
-        pointerMoveTo(x, (from + to) / 2);
-        pointerUpAt(x, to);
+        pointerDownAt(pointerX, from);
+        pointerMoveTo(pointerX, (from + to) / 2);
+        pointerUpAt(pointerX, to);
     }
 
     private static final int MOUSE_WHEEL_STEP = 90;
