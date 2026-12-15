@@ -305,7 +305,16 @@ def generate_custom_client(params, full_url):
     # machines that already saved a config with the option off.
     if allowDrmCapture:
         override['allow-drm-capture'] = 'Y'
-    if direction == 'incoming':
+    if direction == 'incoming' or server != 'rs-ny.rustdesk.com':
+        # The Flutter client decides whether to show the custom FPS / "More
+        # quality" controls like this (flutter/lib/common/widgets/dialog.dart):
+        #   hideFps = (mainIsUsingPublicServer() && !direct) || version < 1.2.0
+        # and mainIsUsingPublicServer() is only false when the
+        # custom-rendezvous-server option is set (using_public_server() checks
+        # get_option("custom-rendezvous-server")). Writing it for "incoming"
+        # only left outgoing/both clients believing they were on the public
+        # RustDesk server, so those sliders disappeared on every relayed
+        # session even though the client was built for our own server.
         override['custom-rendezvous-server'] = server
         override['api-server'] = apiServer
 
