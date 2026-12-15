@@ -1031,18 +1031,6 @@ jobs:
         run: |
           rustup target add ${{ matrix.job.target }}
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
-          # Upstream enables hwcodec (MediaCodec hardware decode/encode) for
-          # arm64/armv7 only; the x86_64/x86 scripts build with `--features
-          # flutter` alone, so those clients advertise no H264/H265 decoding and
-          # fall back to software VP9/AV1. Add hwcodec there so x86 devices and
-          # emulators also get hardware decode.
-          for f in ./flutter/ndk_x64.sh ./flutter/ndk_x86.sh; do
-            if [ -f "$f" ]; then
-              sed -i 's/--features flutter$/--features flutter,hwcodec/' "$f"
-              chmod +x "$f"
-            fi
-          done
-          grep -n -- '--features' ./flutter/ndk_arm64.sh ./flutter/ndk_arm.sh ./flutter/ndk_x64.sh ./flutter/ndk_x86.sh || true
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
             ./flutter/ndk_arm64.sh
