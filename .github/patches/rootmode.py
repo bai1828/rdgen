@@ -547,10 +547,10 @@ def main():
     )
 
     # Touch taps on the controller must not wait for the double-tap timeout:
-    # the recognizer holds the gesture arena for kDoubleTapTimeout (300ms)
-    # before onTapUp can send DOWN/UP, which was the dominant input latency
-    # in touch mode. Two ordinary taps already arrive as a double tap on the
-    # remote side, so the recognizer is left out.
+    # the double-tap recognizers and the two custom recognizers hold the
+    # gesture arena for kDoubleTapTimeout (300ms) on every touch, delaying
+    # onTapUp (where touch mode sends DOWN/UP) by 300ms. Remove them where they
+    # are meaningless (mobile touch mode).
     apply_edits(
         "flutter/lib/common/widgets/remote_input.dart",
         [
@@ -567,6 +567,47 @@ def main():
                 "      // before onTapUp could send its DOWN/UP. Two ordinary taps\n"
                 "      // already reach the remote side as a double tap, so the\n"
                 "      // recognizer is left out and taps fire at pointer-up.\n",
+            ),
+            (
+                "      HoldTapMoveGestureRecognizer:\n"
+                "          GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(\n"
+                "              () => HoldTapMoveGestureRecognizer(),\n"
+                "              (instance) => instance\n"
+                "                ..onHoldDragStart = onHoldDragStart\n"
+                "                ..onHoldDragUpdate = onHoldDragUpdate\n"
+                "                ..onHoldDragCancel = onHoldDragCancel\n"
+                "                ..onHoldDragEnd = onHoldDragEnd),\n",
+                "      // Hold-tap-drag and two-finger tap are no-ops in mobile touch\n"
+                "      // mode (their callbacks bail out), yet each recognizer holds\n"
+                "      // the gesture arena for kDoubleTapTimeout on every tap, adding\n"
+                "      // another 300ms of latency. Only register them where they act\n"
+                "      // (mouse mode / desktop).\n"
+                "      if (!(isMobile && ffiModel.touchMode))\n"
+                "        HoldTapMoveGestureRecognizer:\n"
+                "            GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(\n"
+                "                () => HoldTapMoveGestureRecognizer(),\n"
+                "                (instance) => instance\n"
+                "                  ..onHoldDragStart = onHoldDragStart\n"
+                "                  ..onHoldDragUpdate = onHoldDragUpdate\n"
+                "                  ..onHoldDragCancel = onHoldDragCancel\n"
+                "                  ..onHoldDragEnd = onHoldDragEnd),\n",
+            ),
+            (
+                "      DoubleFinerTapGestureRecognizer:\n"
+                "          GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(\n"
+                "              () => DoubleFinerTapGestureRecognizer(), (instance) {\n"
+                "        instance\n"
+                "          ..onDoubleFinerTap = onDoubleFinerTap\n"
+                "          ..onDoubleFinerTapDown = onDoubleFinerTapDown;\n"
+                "      }),\n",
+                "      if (!(isMobile && ffiModel.touchMode))\n"
+                "        DoubleFinerTapGestureRecognizer:\n"
+                "            GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(\n"
+                "                () => DoubleFinerTapGestureRecognizer(), (instance) {\n"
+                "          instance\n"
+                "            ..onDoubleFinerTap = onDoubleFinerTap\n"
+                "            ..onDoubleFinerTapDown = onDoubleFinerTapDown;\n"
+                "        }),\n",
             ),
         ],
     )
@@ -590,7 +631,8 @@ def main():
         ("flutter/lib/mobile/pages/home_page.dart", ['"move_task_to_back"']),
         (
             "flutter/lib/common/widgets/remote_input.dart",
-            ["double-tap recognizer holds the gesture arena"],
+            ["double-tap recognizer holds the gesture arena",
+             "if (!(isMobile && ffiModel.touchMode))"],
         ),
     ):
         text = read_text(path)
@@ -599,10 +641,13 @@ def main():
         if missing:
             sys.exit(1)
 
-    if "..onDoubleTapDown = onDoubleTapDown" in read_text(
-        "flutter/lib/common/widgets/remote_input.dart"
-    ):
+    remote_input = read_text("flutter/lib/common/widgets/remote_input.dart")
+    if "..onDoubleTapDown = onDoubleTapDown" in remote_input:
         sys.exit("remote_input.dart still registers the double-tap recognizer")
+    if remote_input.replace("\r\n", "\n").count(
+        "if (!(isMobile && ffiModel.touchMode))"
+    ) != 2:
+        sys.exit("remote_input.dart: touch-mode recognizer guards missing")
 
     print("rootmode: P1 done")
 
