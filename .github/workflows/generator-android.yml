@@ -1014,6 +1014,127 @@ jobs:
               if "RDGEN_AUDIO_QUEUE" in line or "pending" in line:
                   print(line.strip())
 
+      - name: cap client audio buffer and send queued audio ahead of video
+        shell: python
+        run: |
+          # Two latency fixes that touch neither the protocol nor the relay:
+          #
+          # 1. Client (src/client.rs): cap the decoded PCM ring at 300 ms.
+          #    try_shrink only reacts every 12 s and removes ~25 ms per 100 ms
+          #    buffered, so once network jitter pushed the ring above real time
+          #    it stayed there - a 40 ms relay turned into a 1-2 s audio lag.
+          #    Drop the excess on every append instead.
+          # 2. Host (src/server/connection.rs): while rx (audio and other small
+          #    messages) has items queued, skip the video branch of the
+          #    connection select, so a large video frame cannot head-of-line
+          #    block the small messages already waiting.
+          import io
+
+          def patch(path, edits, marker):
+              raw = io.open(path, encoding="utf-8", newline="").read()
+              if marker in raw:
+                  print("already patched %s" % path)
+                  return
+              crlf = "\r\n" in raw
+              body = raw.replace("\r\n", "\n")
+              for old, new in edits:
+                  if body.count(old) != 1:
+                      raise SystemExit(
+                          "%s: anchor matched %d times (expected 1)" % (path, body.count(old))
+                      )
+                  body = body.replace(old, new, 1)
+              if crlf:
+                  body = body.replace("\n", "\r\n")
+              io.open(path, "w", encoding="utf-8", newline="").write(body)
+              print("patched %s (crlf=%s)" % (path, crlf))
+
+          patch(
+              "src/client.rs",
+              [
+                  (
+                      "pub const AUDIO_BUFFER_MS: usize = 3000;\n",
+                      "pub const AUDIO_BUFFER_MS: usize = 3000;\n"
+                      "#[cfg(not(target_os = \"linux\"))]\n"
+                      "/// RDGEN_AUDIO_TRIM: ceiling for buffered PCM. Jitter can push\n"
+                      "/// the ring above real time and the old 12 s shrink never\n"
+                      "/// caught up; anything above this target is dropped at once.\n"
+                      "pub const AUDIO_TARGET_MS: usize = 300;\n",
+                  ),
+                  (
+                      "    pub fn append_pcm(&mut self, buffer: &[f32]) {\n"
+                      "        let having = self.append_pcm2(buffer);\n"
+                      "        self.try_shrink(having);\n"
+                      "    }\n"
+                      "}\n",
+                      "    pub fn append_pcm(&mut self, buffer: &[f32]) {\n"
+                      "        let having = self.append_pcm2(buffer);\n"
+                      "        self.trim_excess(having);\n"
+                      "        self.try_shrink(having);\n"
+                      "    }\n"
+                      "\n"
+                      "    /// RDGEN_AUDIO_TRIM: drop the oldest samples while the buffer\n"
+                      "    /// is above AUDIO_TARGET_MS. Playback is anchored to the\n"
+                      "    /// device clock, so once a burst pushes data ahead of real\n"
+                      "    /// time the ring stays at that raised level until something\n"
+                      "    /// skips it. Trim on every append: latency stays bounded no\n"
+                      "    /// matter how bursty the transport is.\n"
+                      "    fn trim_excess(&self, having: usize) {\n"
+                      "        let target = self.1 * AUDIO_TARGET_MS / 1000;\n"
+                      "        if having <= target {\n"
+                      "            return;\n"
+                      "        }\n"
+                      "        let mut lock = self.0.lock().unwrap();\n"
+                      "        let occupied = lock.occupied_len();\n"
+                      "        if occupied <= target {\n"
+                      "            return;\n"
+                      "        }\n"
+                      "        // Stereo frames: skip an even number of samples so L/R\n"
+                      "        // stay aligned.\n"
+                      "        let skip = (occupied - target) & !1;\n"
+                      "        if skip == 0 {\n"
+                      "            return;\n"
+                      "        }\n"
+                      "        lock.skip(skip);\n"
+                      "        let generation = self.signal_discontinuity();\n"
+                      "        drop(lock);\n"
+                      "        hbb_common::throttled_log!(\n"
+                      "            audio_playback::AUDIO_PLAYBACK_LOG_INTERVAL,\n"
+                      "            debug,\n"
+                      "            \"Audio buffer latency trim: skipped={skip}, target={target}, generation={generation}\"\n"
+                      "        );\n"
+                      "    }\n"
+                      "}\n",
+                  ),
+              ],
+              "RDGEN_AUDIO_TRIM",
+          )
+
+          patch(
+              "src/server/connection.rs",
+              [
+                  (
+                      "        let mut manual_disconnect = false;\n"
+                      "        loop {\n"
+                      "            tokio::select! {\n",
+                      "        let mut manual_disconnect = false;\n"
+                      "        loop {\n"
+                      "            // RDGEN_AUDIO_PRIORITY: if rx (audio, misc, ...) has\n"
+                      "            // anything queued, skip the video branch for this round:\n"
+                      "            // a video frame is large and writing it blocks the socket\n"
+                      "            // for the small messages waiting behind it.\n"
+                      "            let rx_has_pending = !rx.is_empty();\n"
+                      "            tokio::select! {\n",
+                  ),
+                  (
+                      "                Some((instant, value)) = rx_video.recv() => {\n"
+                      "                    if !conn.video_ack_required {\n",
+                      "                Some((instant, value)) = rx_video.recv(), if !rx_has_pending => {\n"
+                      "                    if !conn.video_ack_required {\n",
+                  ),
+              ],
+              "RDGEN_AUDIO_PRIORITY",
+          )
+
       - name: replace flutter icons
         if: ${{ env.iconlink_url != 'false' }}
         run: |
