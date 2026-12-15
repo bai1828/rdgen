@@ -20,7 +20,9 @@ Idempotent: every inserted line carries the marker comment.
 
 import io
 import os
+import re
 import shutil
+import urllib.parse
 
 MARKER = "rdgen-mirror"
 MIRRORS = (
@@ -101,6 +103,69 @@ def flutter_sdk():
     return ""
 
 
+def pub_cache():
+    env = os.environ.get("PUB_CACHE", "").strip()
+    if env:
+        return env
+    home = os.path.expanduser("~")
+    for candidate in (os.path.join(home, ".pub-cache"),
+                      os.path.join(os.environ.get("LOCALAPPDATA", home), "Pub", "Cache")):
+        if os.path.isdir(candidate):
+            return candidate
+    return ""
+
+
+def plugin_gradle_files():
+    """Every Flutter plugin's android/build.gradle(.kts).
+
+    A plugin resolves its own buildscript classpath (kotlin-gradle-plugin,
+    AGP, ...) from the `repositories` block in its own build.gradle, not from
+    the root project's allprojects block. So the plugin files have to be
+    patched as well, and they live in the pub cache rather than in the
+    workspace.
+    """
+    found = set()
+
+    # 1. the resolved package list, when pub get has already run
+    cfg = os.path.join("flutter", ".dart_tool", "package_config.json")
+    if os.path.isfile(cfg):
+        import json
+        try:
+            data = json.loads(read(cfg))
+        except Exception as exc:
+            print("  WARNING cannot parse %s: %s" % (cfg, exc))
+            data = {}
+        for pkg in data.get("packages", []):
+            uri = pkg.get("rootUri") or ""
+            if uri.startswith("file://"):
+                root = urllib.parse.unquote(uri[len("file://"):])
+                if re.match(r"^/[A-Za-z]:", root):
+                    root = root[1:]
+            elif uri.startswith("../") or uri.startswith("./"):
+                root = os.path.join("flutter", ".dart_tool", uri)
+            else:
+                continue
+            root = os.path.normpath(root)
+            for name in ("build.gradle", "build.gradle.kts"):
+                path = os.path.join(root, "android", name)
+                if os.path.isfile(path):
+                    found.add(path)
+
+    # 2. the pub cache itself, so this works even before pub get
+    cache = pub_cache()
+    if cache:
+        import glob
+        for pattern in ("hosted/*/*/android/build.gradle",
+                        "hosted/*/*/android/build.gradle.kts",
+                        "git/*/android/build.gradle",
+                        "git/*/android/build.gradle.kts"):
+            for path in glob.glob(os.path.join(cache, pattern)):
+                found.add(path)
+    else:
+        print("::warning::pub cache not found, plugin build files left unpatched")
+    return sorted(found)
+
+
 def main():
     targets = [
         # plugin resolution (dev.flutter.flutter-plugin-loader) + app modules
@@ -130,8 +195,16 @@ def main():
         added, saw = patch(target)
         total += added
         saw_any = saw_any or saw
-    print("gradle_mirrors: %d mirror entries inserted" % total)
-    if not saw_any:
+
+    plugins = plugin_gradle_files()
+    print("plugins: %d candidate build files" % len(plugins))
+    plugin_added = 0
+    for target in plugins:
+        added, _ = patch(target)
+        plugin_added += added
+    print("gradle_mirrors: %d mirror entries inserted (%d in %d plugin files)"
+          % (total + plugin_added, plugin_added, len(plugins)))
+    if not saw_any and not plugins:
         raise SystemExit("gradle_mirrors: no repositories block found anywhere")
 
 

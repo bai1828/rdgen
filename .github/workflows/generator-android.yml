@@ -966,7 +966,10 @@ jobs:
           # makes Gradle abort with "Build was configured to prefer settings
           # repositories over project repositories". So the existing
           # `repositories {` blocks are patched in place instead, leaving the
-          # original entries behind as a fallback.
+          # original entries behind as a fallback. That includes every Flutter
+          # plugin's own android/build.gradle in the pub cache: a plugin resolves
+          # its buildscript classpath (kotlin-gradle-plugin, AGP) from its own
+          # repositories block, not from the root project's allprojects block.
           wget -q https://raw.githubusercontent.com/bai1828/rdgen/refs/heads/master/.github/patches/gradle_mirrors.py
           python gradle_mirrors.py
           echo "--- settings.gradle after patching ---"
