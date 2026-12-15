@@ -546,6 +546,31 @@ def main():
         ],
     )
 
+    # Touch taps on the controller must not wait for the double-tap timeout:
+    # the recognizer holds the gesture arena for kDoubleTapTimeout (300ms)
+    # before onTapUp can send DOWN/UP, which was the dominant input latency
+    # in touch mode. Two ordinary taps already arrive as a double tap on the
+    # remote side, so the recognizer is left out.
+    apply_edits(
+        "flutter/lib/common/widgets/remote_input.dart",
+        [
+            (
+                "      DoubleTapGestureRecognizer:\n"
+                "          GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(\n"
+                "              () => DoubleTapGestureRecognizer(), (instance) {\n"
+                "        instance\n"
+                "          ..onDoubleTapDown = onDoubleTapDown\n"
+                "          ..onDoubleTap = onDoubleTap;\n"
+                "      }),\n",
+                "      // The double-tap recognizer holds the gesture arena for\n"
+                "      // kDoubleTapTimeout, so every single touch tap waited ~300ms\n"
+                "      // before onTapUp could send its DOWN/UP. Two ordinary taps\n"
+                "      // already reach the remote side as a double tap, so the\n"
+                "      // recognizer is left out and taps fire at pointer-up.\n",
+            ),
+        ],
+    )
+
     # Report what we ended up with, so a regression is visible in the CI log.
     print("--- verification ---")
     for path, needles in (
@@ -563,12 +588,21 @@ def main():
             ['translate("Root Mode")', "if (!serverModel.rootModeOk)"],
         ),
         ("flutter/lib/mobile/pages/home_page.dart", ['"move_task_to_back"']),
+        (
+            "flutter/lib/common/widgets/remote_input.dart",
+            ["double-tap recognizer holds the gesture arena"],
+        ),
     ):
         text = read_text(path)
         missing = [n for n in needles if n not in text]
         print("  %-56s %s" % (os.path.basename(path), "OK" if not missing else "MISSING " + str(missing)))
         if missing:
             sys.exit(1)
+
+    if "..onDoubleTapDown = onDoubleTapDown" in read_text(
+        "flutter/lib/common/widgets/remote_input.dart"
+    ):
+        sys.exit("remote_input.dart still registers the double-tap recognizer")
 
     print("rootmode: P1 done")
 
