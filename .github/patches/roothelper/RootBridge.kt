@@ -109,6 +109,13 @@ object RootBridge {
             Log.w(TAG, "root mode is off, not starting daemon")
             return false
         }
+        // A failed connect or a session that ended without stop() can leave
+        // process/socket behind; clean it up before launching another daemon
+        // so helpers cannot accumulate.
+        if (process != null || socket != null) {
+            Log.i(TAG, "cleaning up previous session before start")
+            stop()
+        }
         val localPort = 39000 + SecureRandom().nextInt(1000)
         val localToken = randomToken()
         token = localToken
@@ -157,7 +164,10 @@ object RootBridge {
         }
 
         isActive = true
-        readerThread = thread(isDaemon = true, name = "rd-root-reader") { pump() }
+        val activeSocket = socket
+        readerThread = thread(isDaemon = true, name = "rd-root-reader") {
+            if (activeSocket != null) pump(activeSocket)
+        }
         finishStart(true)
         Log.i(TAG, "daemon session active on port $localPort")
         return true
@@ -512,8 +522,7 @@ object RootBridge {
         return d
     }
 
-    private fun pump() {
-        val s = socket ?: return
+    private fun pump(s: Socket) {
         try {
             val input = DataInputStream(s.getInputStream())
             while (running.get()) {
@@ -563,7 +572,12 @@ object RootBridge {
                 Log.w(TAG, "pump ended: $e")
             }
         } finally {
-            isActive = false
+            // Only clear the flag when this pump still owns the session: a
+            // stop() followed by a new start() replaces `socket`, and the old
+            // pump ending afterwards must not mark the new session inactive.
+            if (socket === s) {
+                isActive = false
+            }
         }
     }
 

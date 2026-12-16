@@ -141,32 +141,35 @@ public final class RootHelperDaemon {
 
         ServerSocket server = new ServerSocket(port, 1,
                 InetAddress.getByName("127.0.0.1"));
+        // A failed launch (bad token, aborted connect, app killed before the
+        // handshake) would otherwise leave this process blocked in accept()
+        // forever, since nothing would ever connect and close the socket.
+        server.setSoTimeout(15000);
         Log.i(TAG, "listening on 127.0.0.1:" + port);
         try {
-            while (running.get()) {
-                Socket client;
-                try {
-                    client = server.accept();
-                } catch (IOException io) {
-                    if (!running.get()) {
-                        break;
-                    }
-                    Log.w(TAG, "accept failed: " + io);
-                    continue;
+            Socket client;
+            try {
+                client = server.accept();
+            } catch (IOException io) {
+                if (!running.get()) {
+                    return;
                 }
-                Log.i(TAG, "client connected");
-                try {
-                    handleClient(client);
-                } catch (Throwable t) {
-                    Log.w(TAG, "client session ended: " + t);
-                } finally {
-                    // Only the session dies here: the daemon stays up so the app
-                    // can reconnect after a restart without paying for a new su
-                    // prompt.
-                    teardownSession();
-                    closeQuietly(client);
-                    Log.i(TAG, "client disconnected, waiting for next");
-                }
+                Log.w(TAG, "accept failed: " + io);
+                return;
+            }
+            Log.i(TAG, "client connected");
+            try {
+                handleClient(client);
+            } catch (Throwable t) {
+                Log.w(TAG, "client session ended: " + t);
+            } finally {
+                teardownSession();
+                closeQuietly(client);
+                // One daemon serves exactly one session. Staying up after the
+                // client disconnected leaked ~50 MB PSS per session: RootBridge
+                // always launches a fresh daemon (new port/token) on the next
+                // start, so nothing ever reconnected to this one.
+                Log.i(TAG, "client disconnected, exiting");
             }
         } finally {
             closeQuietly(server);
